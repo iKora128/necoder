@@ -7150,6 +7150,8 @@ PYEOF"#;
             )
             .blur_radius(px(16.))])
             .p(px(4.))
+            // 下の transcript へクリック・ホイールを通さない。
+            .occlude()
             // タブ、transcript、別のピル、パネル外を含め、どこか他を押したら閉じる。
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.open_menu = None;
@@ -12170,21 +12172,27 @@ PYEOF"#;
             .as_ref()
             .is_some_and(|focus| focus.is_focused(window));
         let mut menu = div()
+            .debug_selector(|| "context-menu".into())
             .absolute()
             .left(px(11.))
             .bottom(px(150.))
             .w(px(320.))
             .max_h(px(300.))
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .bg(theme.bg2)
             .border_1()
             .border_color(theme.border)
             .rounded(px(8.))
             .p(px(4.))
+            // 下の transcript へクリック・ホイールを通さない（候補の上でスクロールしても背面が動かない）。
+            .occlude()
             // 入力行（手書きキー流儀・fuzzy は打つたび即時）。
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(4.))
                     .mx(px(4.))
@@ -12213,30 +12221,41 @@ PYEOF"#;
                 .track_focus(focus)
                 .on_key_down(cx.listener(Self::on_context_key_down));
         }
-        menu.children(matches.into_iter().enumerate().map(|(file_index, path)| {
-            let already = attached.contains(&path);
-            div()
-                .id(("context-file", file_index))
-                .flex()
-                .items_center()
-                .px(px(9.))
-                .py(px(4.))
-                .rounded(px(5.))
-                .text_size(px(11.5))
-                .text_color(if already { theme.fg2 } else { theme.fg1 })
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.bg3))
-                .child(path.clone())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        // ドロップダウンの track_focus（閉じる面）へフォーカスを渡さない。
-                        cx.stop_propagation();
-                        this.add_context(path.clone(), cx);
-                        this.focus_composer(window, cx);
-                    }),
-                )
-        }))
+        // 候補が面の高さを超えたら候補の中だけでスクロールする（入力行は上に残す）。
+        let rows = div()
+            .id("context-files")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        menu.child(
+            rows.children(matches.into_iter().enumerate().map(|(file_index, path)| {
+                let already = attached.contains(&path);
+                div()
+                    .id(("context-file", file_index))
+                    .debug_selector(move || format!("context-file-{file_index}"))
+                    .flex()
+                    .items_center()
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .text_size(px(11.5))
+                    .text_color(if already { theme.fg2 } else { theme.fg1 })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.bg3))
+                    .child(path.clone())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            // ドロップダウンの track_focus（閉じる面）へフォーカスを渡さない。
+                            cx.stop_propagation();
+                            this.add_context(path.clone(), cx);
+                            this.focus_composer(window, cx);
+                        }),
+                    )
+            })),
+        )
     }
 
     /// ＋context 絞り込みのキー入力（Esc 閉じ / backspace / 印字。Enter は先頭候補を添付）。
@@ -17033,6 +17052,70 @@ PYEOF"#;
                 "composer へ戻る"
             );
         });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// ＋context の候補の上でホイールを回すと、候補の中だけが動き背面の transcript は動かない。
+    #[gpui::test]
+    fn context_menu_scroll_does_not_reach_transcript(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "context_scroll");
+        let (panel, cx) = cx.add_window_view(|_window, cx| {
+            let mut panel = AgentPanel::new(Theme::dark(), cx);
+            panel.context_files = (0..40)
+                .map(|index| SharedString::from(format!("src/file_{index:02}.rs")))
+                .collect();
+            let active = panel.active;
+            panel.threads[active].entries = (0..200)
+                .map(|index| Entry::Agent(format!("応答 {index}").into()))
+                .collect();
+            panel
+        });
+        cx.update(|window, cx| {
+            panel.update(cx, |panel, cx| panel.toggle_context_menu(window, cx));
+        });
+        cx.run_until_parked();
+        let scroll_at =
+            |cx: &mut gpui::VisualTestContext, position: gpui::Point<Pixels>, delta_y: f32| {
+                cx.simulate_event(gpui::ScrollWheelEvent {
+                    position,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta_y))),
+                    ..Default::default()
+                });
+                cx.run_until_parked();
+            };
+        let transcript_top = |cx: &mut gpui::VisualTestContext| {
+            panel.read_with(cx, |panel, _cx| {
+                let top = panel.transcript_list.logical_scroll_top();
+                (top.item_ix, top.offset_in_item)
+            })
+        };
+        let menu = cx
+            .debug_bounds("context-menu")
+            .expect("＋context が描かれている");
+        let first_row = cx.debug_bounds("context-file-0").expect("先頭の候補");
+
+        // 背面に届けば transcript は動く（この位置で動くことを先に確かめる）。
+        let before = transcript_top(cx);
+        scroll_at(
+            cx,
+            gpui::point(menu.right() + px(40.), menu.top() - px(100.)),
+            300.,
+        );
+        let moved = transcript_top(cx);
+        assert_ne!(before, moved, "transcript の上ならホイールで動く");
+
+        // 候補の上で上下どちらに回しても transcript は動かない。
+        scroll_at(cx, menu.center(), -300.);
+        scroll_at(cx, menu.center(), 120.);
+        assert_eq!(transcript_top(cx), moved, "背面へホイールが抜けない");
+
+        // 候補の中身はスクロールする（下へ回すと先頭の行が上へずれる）。
+        scroll_at(cx, menu.center(), -300.);
+        let scrolled_row = cx.debug_bounds("context-file-0");
+        assert!(
+            scrolled_row.is_none_or(|row| row.top() < first_row.top()),
+            "候補の中だけがスクロールする"
+        );
         let _ = std::fs::remove_file(settings_path);
     }
 
