@@ -692,6 +692,18 @@ pub trait Host: Send + Sync {
     fn id(&self) -> &str;
     fn display_name(&self) -> &str;
     fn is_remote(&self) -> bool;
+    /// このホストのパスの流儀で `base` の下に `relative` をつなぐ（`relative` が空なら `base` のまま）。
+    ///
+    /// 接続先（常に Linux）は Windows のクライアントからでも `/` でつなぐ。`PathBuf::join` だと
+    /// `/home/user\site` になり、パスを文字列のまま渡す所（`mkdir` の引数・エラー文・選択の照合）で
+    /// `\` が名前の一部として扱われる。手元のホストは OS の流儀（`join`）のまま。
+    fn join_path(&self, base: &Path, relative: &Path) -> PathBuf {
+        if relative.as_os_str().is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(relative)
+        }
+    }
     /// 永続化に使う project URI。local host は `None`、SSH host は資格情報を含まない URI を返す。
     fn project_uri(&self, _path: &Path) -> Option<String> {
         None
@@ -5126,6 +5138,14 @@ impl Host for RemoteHost {
 
     fn is_remote(&self) -> bool {
         true
+    }
+
+    fn join_path(&self, base: &Path, relative: &Path) -> PathBuf {
+        if relative.as_os_str().is_empty() {
+            base.to_path_buf()
+        } else {
+            remote_join(base, relative)
+        }
     }
 
     fn connection_state(&self) -> ConnectionState {
