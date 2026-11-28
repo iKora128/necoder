@@ -1818,6 +1818,10 @@ ssh:
   hint_timed_out: "応答がありません。ネットワーク・VPN・ファイアウォールと、ホスト名・ポートを確認してください"
   hint_bad_permissions: "~/.ssh の権限が緩すぎるため OpenSSH が読み込みません。chmod 700 ~/.ssh と chmod 600 ~/.ssh/config（鍵も 600）で権限を直してください"
   hint_negotiation: "サーバと暗号方式が一致しません（古い sshd）。~/.ssh/config の Host %{host} に、サーバが提示した方式（KexAlgorithms / HostKeyAlgorithms）を追加してください"
+  hint_deploy_version: "接続先に置いたサーバの版が、この necoder と合いません（サーバ: %{actual}・必要: %{expected}）。necoder の exe と同じフォルダの remote にあるサーバが別の版のビルドです。同じ版のものに揃えてから開き直してください"
+  hint_deploy_checksum: "送ったサーバのファイルが接続先で壊れていました（SHA-256 が一致しません）。開き直してください。続く場合は %{host} の空き容量とネットワークを確認してください"
+  hint_deploy_decompress: "送ったサーバのファイルを接続先で展開できませんでした。開き直してください。続く場合は %{host} の空き容量を確認してください"
+  hint_deploy_install: "%{host} にサーバを置けませんでした。~/.local/share/necoder の空き容量と書き込み権限を確認してください"
 askpass:
   host_key_title: 初めて接続するホストです
   host_key_host: 接続先

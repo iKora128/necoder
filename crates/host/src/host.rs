@@ -30,7 +30,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use stream::{ClientStream, StreamHub, StreamKind, StreamReader, StreamWriter};
 
 pub use ssh_link::{
-    askpass_attempt, askpass_token_is_live, test_ssh_connection, SshConnectError, SshFailure,
+    askpass_attempt, askpass_token_is_live, test_ssh_connection, RemoteDeployError,
+    RemoteDeployFailure, SshConnectError, SshFailure,
 };
 pub use stream::{HostPty, ProcessExit, PtyExitWatch, PtySize};
 

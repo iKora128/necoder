@@ -1817,6 +1817,10 @@ ssh:
   hint_timed_out: "No response. Check the network, VPN and firewall, and the host name and port"
   hint_bad_permissions: "OpenSSH ignores ~/.ssh because its permissions are too open. Run chmod 700 ~/.ssh and chmod 600 ~/.ssh/config (and 600 for keys)"
   hint_negotiation: "The server offers no algorithm in common (an old sshd). Add the algorithms it offered (KexAlgorithms / HostKeyAlgorithms) to Host %{host} in ~/.ssh/config"
+  hint_deploy_version: "The server placed on the host does not match this necoder (server: %{actual}, needed: %{expected}). The server in the remote folder next to the necoder executable is from a different build. Put the matching one there and open the project again"
+  hint_deploy_checksum: "The server file arrived damaged on the host (SHA-256 mismatch). Open the project again. If it keeps happening, check free space on %{host} and the network"
+  hint_deploy_decompress: "The host could not unpack the server file. Open the project again. If it keeps happening, check free space on %{host}"
+  hint_deploy_install: "Could not place the server on %{host}. Check free space and write permission for ~/.local/share/necoder"
 askpass:
   host_key_title: You haven't connected to this host before
   host_key_host: Host
