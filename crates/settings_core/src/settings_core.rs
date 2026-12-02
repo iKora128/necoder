@@ -557,6 +557,10 @@ pub struct Settings {
     /// ピルは最初の送信まで空のまま（Zed は常に先張りする側）。off の利点は idle メモリ:
     /// 見ているタブごとにエージェントのプロセスが 1 本立たなくなる。
     pub agent_prewarm: bool,
+    /// transcript 上部の固定プロンプト（既定 on）。上へスクロールしたとき、ビューポート先頭の
+    /// 回答を求めたユーザー発話を上端に固定して「何を頼んだか」を見失わないようにする。
+    /// off にすると帯を出さない（画面を詰めたい人向け）。
+    pub agent_pinned_prompt: bool,
     /// ターン完了の通知音。同梱の猫の声（[`SOUND_VOICES`]・既定 `"nyaan"`）/ `"system"`（OS の音）/
     /// `"off"` / 任意のファイルパス（`~/` 可）。裏の窓で走らせた作業の完了に気づくための音
     /// （`docs/BACKGROUND.md` の原点痛点）。**見ている画面では鳴らさない**。
@@ -733,6 +737,7 @@ impl Default for Settings {
             submit_on_enter: false,
             agent_auto_name: true,
             agent_prewarm: true,
+            agent_pinned_prompt: true,
             sound_done: "nyaan".to_string(),
             sound_waiting: "nyaan".to_string(),
             sound_volume: 100,
@@ -904,6 +909,7 @@ pub const DEFAULT_SETTINGS_JSON: &str = r#"{
   "submit_on_enter": false,
   "agent_auto_name": true,
   "agent_prewarm": true,
+  "agent_pinned_prompt": true,
   "sound_done": "nyaan",
   "sound_waiting": "nyaan",
   "sound_volume": 100,
@@ -1931,6 +1937,17 @@ mod tests {
         ])
         .expect("マージできる");
         assert!(store.settings().submit_on_enter);
+    }
+
+    #[test]
+    fn pinned_prompt_defaults_on_and_can_be_turned_off() {
+        assert!(SettingsStore::default().settings().agent_pinned_prompt);
+        let store = SettingsStore::from_json_layers(&[
+            DEFAULT_SETTINGS_JSON,
+            r#"{ "agent_pinned_prompt": false }"#,
+        ])
+        .expect("マージできる");
+        assert!(!store.settings().agent_pinned_prompt);
     }
 
     #[test]

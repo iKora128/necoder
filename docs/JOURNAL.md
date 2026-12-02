@@ -4575,3 +4575,10 @@
   - X11 は `WindowOptions::app_id` を読まない（gpui_linux の x11 は `set_app_id` でだけ WM_CLASS を付ける）
   - Linux の WebView 埋め込みは wry の `build_as_child` が X11 専用で、Wayland は GTK の部品として組む（`build_gtk`）必要があり gpui には置き場が無い。当面はブラウザへ退避。やるなら別プロセスの窓
 - 次: x86_64 実機と Wayland セッションでの確認、通知音（`pw-play` / `paplay`）、ドックのバッジ（Unity LauncherEntry）、.deb / AppImage
+
+## 2026-12-02 — 固定プロンプトを「その位置の回答を求めた指示」に追従させる
+
+- きっかけ: 本人「スレッドを遡ったとき、プロンプトが前回分しか上に固定されない。前はプロンプトごとに残っていた」。調べると 2026-08-18 の `4b7cd96` から `render_pinned_prompt` は `rposition` で最後のユーザー発話だけを見ており、デグレではなく元からの挙動だった。
+- 直し: `pinned_user_entry_index` を足し、ビューポート先頭にかかる回答を求めたユーザー発話を出す。先頭のユーザー発話が上端で欠けていればその発話を、上端ちょうどなら 1 つ前を出し、帯を消すのは会話の先頭に戻ったときだけにした（発話が先頭を通るたびに帯が消えると、帯の高さぶん transcript が上下に揺れる）。帯のクリックは最新なら末尾へ、古い指示ならその指示へスクロールする。設定 `agent_pinned_prompt`（既定 on）で帯ごと消せ、設定 › 動作とエディタにトグルを置いた。
+- 検証: `cargo test -p agent_panel`（208・新規 `pinned_prompt_follows_the_answer_at_the_viewport_top`）/ `cargo test -p settings_core`（37・新規 `pinned_prompt_defaults_on_and_can_be_turned_off`）。GUI の目視は Metal Toolchain が無く未実施。
+- 次: 実機で、長い回答を上へ遡ったときに帯がその位置の古い指示へ切り替わることと、設定 off で消えることを確認。

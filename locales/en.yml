@@ -62,6 +62,7 @@ agent:
   auto_prompt_source: "%{label} (%{source})"
   jump_to_previous_user: Previous instruction
   jump_to_latest: Jump to latest
+  jump_to_prompt: Jump to this instruction
   pill_agent: Agent (which AI to talk to)
   pill_agent_locked: The agent can't be changed after the conversation starts. Create a new thread to use another AI
   pill_mode: Permission mode (edit/run approval level)
@@ -1080,6 +1081,8 @@ settings:
   pref_agent_auto_name: Auto-name threads
   pref_agent_prewarm: Connect agents up front
   pref_agent_prewarm_sub: "Connect before you send"
+  pref_agent_pinned_prompt: Pin the prompt
+  pref_agent_pinned_prompt_sub: "Keep the instruction behind the answer at the top while you scroll up"
   pref_sound_done: Completion sound
   pref_sound_waiting: Waiting-for-you sound
   pref_sound_volume: Notification sound volume (%)
