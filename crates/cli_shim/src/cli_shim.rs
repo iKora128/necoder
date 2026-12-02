@@ -274,9 +274,11 @@ mod tests {
     /// Linux は利用者の `~/.local/bin`（sudo 不要）、mac は従来どおり `/usr/local/bin`。
     #[test]
     fn linux_installs_into_the_users_local_bin() {
+        // 絶対パスの形は OS で違う（Windows の CI で `/home/neko` は絶対パスにならない）ので、この OS の物で組む。
+        let home = std::env::temp_dir().join("neko");
         assert_eq!(
-            shim_dir_for(true, Some(PathBuf::from("/home/neko"))),
-            PathBuf::from("/home/neko/.local/bin")
+            shim_dir_for(true, Some(home.clone())),
+            home.join(".local").join("bin")
         );
         assert_eq!(
             shim_dir_for(false, Some(PathBuf::from("/Users/neko"))),
