@@ -4269,3 +4269,280 @@
 - 罠: スクショ用の起動（`--features screenshot`）では管制 IPC が張られない。トーストは開発用の命令 `NECODER_CHAT_PROBE=remote-device-added:<種類>` で同じ受け口を通して撮る（`remote-devices` = トーストを押した先）
 - 未: 実機 iPhone での接続中表示と Push の文面は未確認
 
+## 2026-10-21 — Remote SSH を ssh 1 本の上に作り直す（#79・Windows でも使える・切れても端末が死なない）
+- やったこと: issue #79（Windows で `ssh://…` が「SSH control directory を作れない: /tmp/…」で落ちる）の調べから、
+  Windows の OpenSSH に ControlMaster が無いことを実機で確かめ、本人の判断で「1 本の RPC にまとめる」方へ作り直した
+  （設計の正 `docs/REMOTE-CHANNEL.md`・DECISIONS 同日）。
+  - host: `stream.rs`（wire の型と手元の受け口・offset と窓・繋ぎ直しの Attach）・`server_stream.rs`（daemon 側の
+    プロセス / PTY（`openpty`）/ TCP・流量制御・切れている間の控え）・`ssh_link.rs`（ssh 1 本・POSIX sh の bootstrap が
+    同じ接続の中で配備・askpass を Windows でも・`getrandom`）。`HostProcess` は手元の子か接続先のストリーム、
+    `TerminalLaunch` は手元のプログラムか接続先の端末（`RemoteTerminal`）。daemon は接続ごとのスレッドで、新しい接続が
+    来たら古い接続を切る。`ne` は daemon の Unix socket → Event → 手元 → GUI の制御口。ポート転送は手元の待ち受け + OpenTcp
+  - terminal_view: `remote_pty.rs`（RPC の端末を alacritty の EventLoop に PTY として見せる・unix は Unix socket の対、
+    Windows は loopback TCP の対）。`TerminalView::new_remote`
+  - workspace: askpass を Windows でも・Ports パネルの接続先の分を Windows でも・`hydrate_restored_projects` の git を背景へ
+    （`WorktreeGitFacts`）・パスフレーズの一言を Windows 向けに
+  - 配布: `bundle-windows.ps1` / `release.yml` が Linux 用 remote-server を同梱。`scripts/test-remote-ssh-wsl.ps1`
+    （WSL にユーザー権限の sshd を立てて Windows の client から実 SSH の試験）
+  - ついで: `crates/necoder/build.rs` が Windows 専用の `embed-resource` を mac / Linux でも参照していた
+    （このブランチの前のコミットで入った・Linux でワークスペースを check して発見）→ `cfg(windows)` に閉じた
+- 検証: host Windows 47 / Linux 58・terminal_view Windows / Linux 54 / 58・workspace Windows 298/300
+  （落ちた 2 本はビルド中にロケールを書き換えた取り違えと、既存の CRLF 依存の `a_merge_in_progress_is_found_and_aborted`）・
+  **実 SSH（Windows の ssh.exe → WSL の sshd）10 本すべて緑**（sshd の SIGSTOP で「無言で死んだ回線」も・凍結を解いて 0.16 秒で復帰）・GUI で WSL の端末を目視（プロンプト・色・題名・`uname`）。
+  acp_client の試験はこの機械の `python3` が Store の空の入口で起動できず多数落ちる（環境・今回と無関係）
+- 学び/罠:
+  - **フレームを分けて書くと 1 往復 ~40ms**（Nagle × 遅延 ACK・`-T` の ssh は TCP_NODELAY を立てない）。`write_frame` を
+    1 回の書き込みにして 45ms → 2ms。ControlMaster 時代も同じ形だったので mac も速くなるはず
+  - **alacritty の EventLoop のキーは OS で違う**（unix 0 / 1・Windows 2 / 1）。違うと EventLoop は黙って捨て、試験も
+    「終わる時の読み切り」で偶然通る。生きている間に往復する試験で固定した（誤ったキーで落ちることも確かめた）
+  - `cargo fmt --all` は整形されていない既存のファイルまで書き換える。触ったファイルだけを整形すること
+  - 試験の接続（TCP の対）は手元が drop しても reader が socket を握るので、server を待つ前に Shutdown を送る
+  - ユーザー権限の sshd はパスワード認証ができない（shadow を読めない）→ askpass の実機確認は別に要る
+- 次: mac の実機で Remote SSH 一通り（REMOTE-CHANNEL R9）・askpass の実機確認（R10）・WSL のフォルダを開く（W8）・
+  issue #79 への返信（文面は本人の確認の後）
+
+## 2026-10-30 — 初めてのホストの確認をボタンにした（「config に書いたのに新しいホストへ繋がらない」）
+
+- きっかけ: 「~/.ssh/config に書いたのに、新しいホストへ SSH できない」という話の確認
+- 調べたこと:
+  - config の読み取りは正常。手元の 68 ホスト（大文字・`_` 入りを含む）は全部 `SshProject::parse` を素通りし、ssh の解決も
+    config どおり。ピッカーは開くたびに config を読み直す。Docker の実 SSH 11 本も緑
+  - **初めてのホストだけが落ちる**: known_hosts が空のホストを `test_ssh_connection` で試すと、askpass が無ければ
+    「Host key verification failed」（`HostKeyUnknown`）、askpass が `yes` を返せば通って known_hosts に 1 行増える
+  - GUI は OpenSSH の「continue connecting (yes/no/[fingerprint])?」を**パスワードと同じ伏せ字の欄**に出していた。
+    確かめる場面だと気づけず Escape で閉じる＝取り消し＝失敗、が原因の本命（比較: VSCode は Continue ボタン、Zed は
+    yes/no の問いだけ伏せ字を外した欄）
+- やったこと:
+  - UI-SPEC「初めてのホストの確認」を先に書いた
+  - workspace: `AskpassQuestion::from_prompt`（`yes/no` を含めば確認・`authenticity of host` なら接続先と鍵の種類・指紋を
+    読む）。確認は `render_askpass_confirm`（見出し・接続先・指紋 mono・説明・`やめる` / `接続する`）で、Enter = yes・
+    Escape = no を OpenSSH へ返す（取り消しにしない）。失敗の案内 `hint_host_key_unknown` を新しい表示に合わせた
+  - 開発用: `NECODER_ASKPASS_PROBE=hostkey` で確認の表示を出せる
+- 検証: workspace 317 / necoder / i18n 緑（新しい試験 3 本: 原文の読み分け 2・yes / no を返して閉じる 1）・
+  offscreen 撮影で日本語 / 英語の表示を目視
+- 罠: OpenSSH 10 は `key fingerprint is:` とコロンが付く（9 までは付かない）。両方読む
+- 次: R10 の実機確認（GUI で「接続する」を押して初めてのホストへ繋がる）
+
+## 2026-11-02 — Agent タブで ⌘T = 新しいスレッド
+
+- きっかけ: 「Agent タブで ⌘T したら新しいタブを開けないの？」。⌘T はエディタの「ワークスペースのシンボル検索」で、
+  Agent タブの入力欄もエディタの部品なのでそれが動いていた。⌘W（スレッドを閉じる）はあるのに対の ⌘T が無かった
+- やったこと:
+  - keymap: `AgentPanel` に `cmd-t` = `workspace::NewThread`、さらに `AgentPanel > Editor` のセクションを足した
+    （入力欄は Editor が一番深い context。同じ深さでは後から足した束縛が勝つので、Editor セクションより後ろに置く）
+  - `key_for_action`（パレットのキー併記）を「context 無しの束縛を先に」に変えた。そのままだと新規スレッドの併記が
+    Agent タブの中でしか効かない ⌘T になる。ついでに `ControlNext` の併記も Fleet の一覧の中だけの ⏎ から ⌘⇧U に戻った。
+    mac のメニューは gpui が既定の context（Workspace > Pane > Editor）で評価して選ぶので ⌘⇧A のまま
+  - UI-SPEC のキー表に 1 行
+- 検証: workspace 全体 64 本緑。入力欄にフォーカスして ⌘T でスレッドが 1 枚増える試験は、`AgentPanel > Editor` を
+  外すと落ちる（シンボル検索に取られる）ことも確かめた
+
+## 2026-11-02 — Codex が「起動直後に終了（終了コード 0）」: 使用中のアダプタの版を消していた
+
+- きっかけ: 「今の necoder で Codex が使えない」。保存された transcript では、14:15:30 の送信が「エージェントが起動直後に
+  終了しました（終了コード 0）」で閉じていた。同じ時刻に codex-acp 2.5.0 の導入が走っていた（npm の取得が 14:15:05、
+  公開が 14:15:24。導入の後始末が前の版のフォルダを消す）
+- 分かったこと:
+  - アダプタは起動後も自分の版のファイルを使う。codex-acp は `initialize` で Codex 本体を、会話中も同梱の `rg`・
+    `codex-code-mode-host` を版のディレクトリから起こす。起動直後にフォルダを消すと `initialize` が「Codex process has
+    exited」で失敗する（2.5.0 で再現）。`remove_stale_versions` のコメントの「起動時に読み込み済みなので動き続ける」は誤り
+  - 失敗したスレッドには Codex を選んだ後も Claude の会話 ID とモデル「opus」が保存されていた。Claude から替えた直後に、
+    先張りの Claude のプロセスが送る知らせ（開始・広告）がそのまま届いていた（10-21 に見つけて未コミットだった修正の件）
+  - アダプタ単体（不正なモデル名・同時起動 4 本・導入直後の同時起動）では落ちない。今の状態では同じスレッドから送れる
+- やったこと:
+  - `install::VersionLease`: 置き場の版から起こすコマンドが、`<版のディレクトリ名>.lock` の共有ロックを持つ（`AgentCommand`
+    が生きている間＝プロセスが動いている間）。版の中に置かないのは、Windows で開いているファイルを含むディレクトリを動かせないため
+  - 古い版の削除は排他ロックが取れた版だけ。ロックを持ったまま `.removing-*` へ退けてから消す。起こす側は印を付けてから版を
+    確かめ直すので、退けた後の版を使わない
+  - 起動 12 秒後（レジストリの取り直しの後）に `sweep_stale_adapters`: レジストリのキャッシュの npm の版と組み込みの既定の版
+    以外を、使用中でなければ消す。止まった削除の跡と版の無い印も片付ける。アップデート確認を切っていても回す
+  - agent_panel: セッションの知らせは `deliver_session_event` で「今のセッションの番号」のスレッドにだけ届ける。替えた時に
+    番号を 0 にする（10-21 の修正を取り込み、判定をメソッドに切り出して試験を付けた）
+- 検証: acp_client 148・agent_panel 183・workspace 318 本緑。新しい試験 4 本（使用中の版が残る / 消している最中は印を付け
+  られない / 掃除の対象 / 替えた後の知らせが届かない）。判定を外すと切り替えの試験が落ちることを確認。offscreen の実アプリで
+  Codex が応答し、会話中は necoder が 2.5.0 の印を掴んでいることを `lsof` で確認
+- 罠: 試験の並列実行で、別の試験が子プロセスを起こす瞬間（fork〜exec）に印の記述子が複製され、ロックが一瞬残る。本番では
+  消さない側に倒れるだけ。試験は掃除を数回試す
+- 次: 終了コード 0 を出したプロセスは stderr が残っておらず特定できていない（版の削除・前のセッションの知らせのどちらの経路も塞いだ）
+
+## 2026-11-03 確認待ち（並走の見落としを無くす）
+
+- やったこと: 本人報告「複数のタブで、どこに命令して、どれを確認していないか分からない。通知は開いても消えないので見る価値がない」。比較モック（`mock/attention-patterns.html` / `mock/attention-workspace.html`）で本人が選んだ形を実装した。正は UI-SPEC §8「確認待ち」。
+  - agent_panel: 未確認の判定を「アクティブなタブ」から「画面に出ていて窓が前面」へ。見たの判定を 1 か所に集約（狙って開いたら即時・⌃Tab や窓に戻っただけなら 0.7 秒留まったら）。未確認を DB `thread_unseen` へ。`PanelEvent::ThreadViewed` を新設。面・線・動きは `attention.rs` の `thread_state_layers` に寄せ、タブ・スレッド一覧・Fleet のタブと Task 行が共用
+  - workspace: 件数を `attention.rs` の 1 か所に（レール・スレッドアイコン・枠の見出し・statusbar・Dock）。`◐N` とレールの Fleet の err 色と、statusbar の順送りのティッカーを削除。⌘⇧U が Editor でも効き、全リポジトリ + Chat を巡る。通知は見たら既読にし `dismiss_system_notification` で OS からも取り下げる
+  - スレッド一覧: 色の枠・見出し・絞り込み・頼んだことの行。下段のファイルツリーと凡例を削除
+- 読み違えかけた点: 本人の「AI スレッドとファイルブラウザ両方いらない」は、スレッド一覧の下段に付いていたファイルツリーのことだった。エクスプローラ本体は今のまま残した（モックではアイコンを消していたので、本人に確認が要る）
+- 検証: `cargo test --workspace --features necoder/runtime-shaders --lib` 全緑（新しい試験: 開いたままのタブの未確認 / 素通りと留まる / あなた待ちは見ても消えない / 再起動 / 見たスレッドの通知だけ既読 / Editor と Fleet で同じ件数 / ⌘⇧U）。隔離 offscreen で Editor と Fleet を目視
+- 罠: `cargo fmt -p workspace` は整形されていない既存ファイルまで書き換える（このリポジトリは rustfmt 未適用の行が多い）。`rustfmt` の結果と一致するのを確かめて戻した。アイコンは `crates/necoder/src/main.rs` の表にも足さないと描かれない
+- 性能の差し戻し: 本人「nyaco で一度 GPU/CPU が爆発した。スレッド本体と分けないと問題になる」。`with_animation` は `window.current_view()` を notify するので、タブの明滅は AgentPanel（transcript を含む）と Workspace を、一覧の行は Workspace を毎秒約 10 回描き直していた（数える試験で 5 秒 49 回）。`with_max_fps` は回数を抑えるだけで再描画の範囲は変えない。別 Entity に分けても `mark_view_dirty` が祖先を dirty にする。明滅と流れる線を撤去し、面と線は静止にした。残る動きは完了の 1 回の光（15fps で 1.1 秒）と既存のスピナー
+- 残件: 既存の `working_spinner`（タブ・行・beacon）も同じ作りで親を毎秒約 10 回描き直し、窓が裏でも止まらない。生成中の間だけなので今回は変えていない
+- 計測の罠: 実窓の CPU は、窓が途中で前面でなくなると桁で変わる（`ps` の %CPU も平均がならされる）。再描画は試験で数えるのが確か
+- 追加（本人要望）: スレッド一覧の行を押した後は ↑↓ でスレッドを切り替える（ワークスペースをまたぐ・レールの `on_rail_key_down` と同じ作り・`threads_focus`）。⏎ で入力欄、Esc で作業面へ。通り過ぎただけでは未確認を消さないよう `select_thread` を分けた。タブ復元がキーの宛先を奪わないよう `restore_chrome_focus_after_tabs` に広げた
+- 次: 本人の実機で OS の通知の取り下げと完了の光を確認
+
+## 2026-11-03 — チャットのスクロールで本文レイアウトを再利用
+- やったこと: `agent_panel` の本文 Entity キャッシュをフレーム全体の登録順から `(RegionId, 同じリージョンの出現回数)` に変更。可視範囲・描画順が変わっても同じ本文を再利用し、計測と描画で同じ View を二度使うことは避ける。List 自身が通知するため、親の重複ホイール通知も除去。
+- 検証: 修正前に可視範囲変更の回帰テストが失敗することを確認。修正後は再利用・重複計測の分離に加え、実ホイール配送での移動、最新へボタン、移動後の文字ヒットテストを検証。実機の CPU / フレーム時間の改善率は未計測。
+- 学び/罠: 文章の内容だけでなく、フレーム全体での登録順もキャッシュ鍵にすると、スクロールで同じ文章のキャッシュが外れる。`ListState::is_scrolled_to_end()` は未計測項目が残ると `None` を返すため、長い会話の「最新へ」判定は別途見直す余地がある。
+
+## 2026-11-04 — スレッド一覧のカクつき: 見えている枠だけ計算する / 数を出す
+
+- きっかけ: 本人「Box を上下スクロールするとカクつく。CPU は大丈夫か」「今何個あって何個見ていないか数を出してほしい」「ベルも数値が出ないのは良くない」
+- 分かったこと: 実機の `sample` でメインスレッドの 25〜68% が描画、うち窓全体のレイアウト計算が 11〜31%。行の組み立ては 0.5〜2.5% で軽い。`overflow_y_scroll` の div は画面外の行も毎回レイアウトする。スクロールは `cx.notify(current_view)` で Workspace ごと描き直す
+- やったこと:
+  - 一覧を `gpui::list` へ（枠 1 つ = 1 項目）。枠の高さを変える要素（行数・副行の数・今いる枠か）だけ `HerdGroupShape` に持って比べ、変わった枠だけ `remeasure_items`、増減した範囲だけ `splice`（`reset` はスクロール位置が飛ぶ）
+  - `ListSizingBehavior::Auto`: 既定の Infer は要素の高さを求めるために、幅の分からないまま 1 回余分に全項目を描く
+  - ↑↓ の追従: 画面外の枠は描かれず行の位置が無いので、先に `scroll_to_reveal_item` で枠を出してから、行の位置で `scroll_by`
+  - 数: 枠の見出しに `全 N`（絞り込む前の数）、絞り込みに `すべて N`、丸にツールチップ。ベルは白い点をやめて未読の件数（`99+` まで）。11-03 の「数字は確認待ちの印に一本化」を本人の指摘で戻した
+- 計測（60 行・12 枠・1680x1000・release。計測コードは一時ツリーだけで本体には入れない。`Window::draw` を直接呼んで時間を取る）:
+
+  | 1 回の描画 | 変更前 p50 | 変更後 p50 |
+  |---|---|---|
+  | スクロール | 11.66ms | 4.58ms |
+  | Workspace の再描画のみ | 11.50ms | 4.60ms |
+  | Workspace + Agent パネル | 12.05ms | 5.52ms |
+
+- やらなかったこと: 一覧の別 Entity 化。生成中の行のスピナーが一覧を dirty にし、別 Entity でも祖先の Workspace は描き直されるので、生成中にほぼ効かない。古い表示が残る危険の方が大きい。スピナー自体の更新を減らすのは見た目が変わるので本人判断待ち
+- 検証: workspace 326 本緑（新しい試験: 画面外の枠を測らない / 末尾まで届く / キーで画面外の枠へ移ると出てくる / 変わった枠だけ測り直す）。隔離 offscreen の実アプリで枠・`全 N`・`すべて N`・ベルの数字を目視
+- 罠: 改名中の入力欄を画面外へスクロールすると、入力欄が描かれずキーが外れる。`cargo ... | grep` はビルド失敗でも成功に見える（`set -o pipefail`）。別セッションが同じ作業ツリーで動いていたので計測は `git worktree` で分けた
+- 次: 実スクロールの体感は本人の実機で確認（ここで測ったのは描画時間で、実際のホイール操作ではない）
+
+## 2026-11-04 — ACP 入力遅延の再調査
+- 計測: 症状が落ち着いた状態で CPU idle 約87%、8論理CPUの負荷平均は1分3.85 / 15分14.64。16GB RAM、スワップ使用約1.96GBだが計測区間のswap入出力は0。遅延発生時の原因は未確定。necoder の短時間 sample では画面レイアウト処理を確認。
+- 修正: `@` 補完が通知ごとに取り出す本文をカーソルの現在行に限定（以前は先頭からキャレットまで、@があればさらに全文を複製）。通常入力で非表示の `/` 候補を組み立てない。長文の途中・末尾での絶対byte位置と全角メンションを保つ回帰テストを追加。
+- 検証: `cargo test -p agent_panel --quiet` 194件通過。ビルドは負荷を抑えるため `CARGO_BUILD_JOBS=2` / `nice -n 10`。実機アプリへの入替え・入力遅延の改善率計測は未実施。
+
+## 2026-11-04 — 通知の数字を「スレッドの本数」に揃える
+
+- きっかけ: ベルを数字にしたら、ベルだけ出来事の件数で、他はスレッドの本数というズレが見えるようになった（同じスレッドで 2 回 / すべて既読 / 再起動 / ミュート）。本人と整理して決めた
+- やったこと:
+  - ベル = まだ見ていないスレッドの本数（`inbox_unread_count` を panel + thread_id で重複排除）。履歴は全件残す
+  - すべて既読 = 全ワークスペース + Chat の未確認も消す（`AgentPanel::mark_all_done_seen`）。あなた待ちは残す。ベルが 0 でも未確認があればボタンを出す（再起動後）
+  - 行の ● で既読 = そのスレッドの項目すべて + 未確認を消す（本数で数えるので 1 件だけ既読にしても数字が減らないため・本人が決めた「未読を 2 種類にしない」の帰結）。○ で未読に戻すのはその行だけで、未確認は戻らない
+  - Box アイコン = 赤が無い時は未確認の本数を白い丸で（`attention_count_mark`）。レールのプロジェクトは白い点のまま（行き先の目印）
+- 残す差: 見たあとのあなた待ちはベルから消えて赤に残る。ミュートはベルに載らないが赤とグレーには数える。再起動後はベル 0 で未確認は残る
+- 検証: workspace 327・agent_panel 194 本緑（新しい試験: 同じスレッドの 2 件を 1 と数える / 行の既読で未確認が消える / すべて既読であなた待ちだけ残る）。隔離 offscreen で 6 件 3 スレッドのときベル・Box・確認待ち・statusbar がすべて 3 になるのを目視
+
+## 2026-11-04 — ACP のログイン（`authenticate`）に対応 / Antigravity を「追加」から使えるように
+
+- きっかけ: 本人の質問「Antigravity / Gemini は ACP に対応していたか」。コードのコメントは「ACP 非対応」のままだったが、公開レジストリに Google 配布の `antigravity-acp`（`agy_acp_server`）が載っていて、CLI にも `agy acp` があった（公式の案内: https://antigravity.google/docs/ide/extensions/acp）。necoder は `authenticate` を送らないので、足しても会話できなかった。
+- 実物の確認（1.4.5・arm64 Mac・空の HOME・サインインはしていない）:
+  - 未ログインの `session/new` は `-32000 "Authentication required"`。手順は `data.message` に入る。
+  - `oauth-personal`: 標準エラーに「Open the following link…」で URL を出して待つ（URL は 521 バイト＝`StderrTail` の 1 行の上限 1000 に収まる）。
+  - `gemini-api-key`: `authenticate` は `GEMINI_API_KEY` の有無を見ずに通り、次の `session/new` が理由つきで断る。キーがあれば開く（偽のキーで確認・prompt は送っていない）。
+  - 起動の initialize は初回 25 秒・2 回目以降 3〜6 秒。
+- 他のエージェントの広告: Codex（codex-acp 2.5.0）= `api-key` / `chat-gpt`（実物）、Gemini CLI 0.66.0 = `oauth-personal` / `gemini-api-key` ほか（配布物のソース）、Claude（claude-agent-acp 0.100.0）= 空（実物）。Codex は未ログイン時にカードから ChatGPT ログインへ進める見込み（Codex のログインそのものは未確認）。
+- やったこと:
+  - `acp_client`: `AgentEvent::AuthRequired` / `AuthLoginUrl` / `AuthLoginCompleted`、`SessionCommand::Authenticate`、`SessionPreferences::login_prompt`。`session/new` と `session/load` はログイン後に開き直す。`session/prompt` の `-32000` は失敗を出してから方式を見せる。判定語に「authentication required」を追加。
+  - パネル: ログインのカード（UI-SPEC §6）。通ったら最後の発話を送り直す。
+  - 初回の遅い起動を落とさないよう `HANDSHAKE_TIMEOUT` を 30 秒から 60 秒へ。
+  - `examples/probe_login.rs`（prompt を送らず実物でログインの流れを見る）。古いコメント・調査文書の「ACP 非対応」を訂正。
+  - ログインで断られた発話だけを通った後に送り直す（`auth_resend`）。先張りや復元のセッションが断られただけなら、返事済みの古い発話を送らない。
+- 決めたこと: 組み込みには戻さない（バイナリ配布は「追加」の経路が合う）。方式はどれも同じ重さで並べる（下の規約の件があるので necoder から勧めない）。
+- 未確認: **本物の Google アカウントでのサインイン**は未実施。`terminal` / `env_var` 型の方式は未対応。SSH 先はバイナリ配布を起動できないので Antigravity は使えない。
+- 注意（規約）: Antigravity 追加利用規約の §6 と FAQ は、第三者のソフトから Antigravity のログインで使うことを違反とし、停止の対象と書いている（FAQ の例は Claude Code / OpenClaw / OpenCode・勧めは API キー）。一方で公式の案内は「ACP に対応した**どのエディタでも**使える」と書き、対応エディタの申請の窓口も無い。ACP 経由を規約がどう扱うかを明記した文は見つかっていない。`agy -p` を第三者アプリに包むのは FAQ が個人プランでは対象外と明言しているので使わない。
+- 検証: acp_client 153・agent_panel 194・necoder 25 本緑（このコミットの内容だけの作業ツリーで全 crate を実行）。実アプリ（`runtime-shaders` + `NECODER_SCREENSHOT`・隔離した `NECODER_HOME` と HOME）で、`type: registry` の `antigravity-acp` のダウンロード・sha256 検証・展開・起動・カードの表示までを目視。
+- 次: v0.1.36 で本人が実機のサインインを確かめる。
+
+## 2026-11-04 — Chat でコネクタを使う（Claude のみ）
+- やったこと: `chat.connectors`・設定「コネクタ」のページと詳細モーダル・道具ごとの 3 段階の権限・確認カードの「常に許可」。一覧は `acp_client::connector`（`mcp_status`・モデルを呼ばない）。ロゴは Simple Icons。文書は CHAT / DECISIONS / UI-SPEC / GLOSSARY / ARCHITECTURE。
+- 確かめたこと（実アプリ・隔離環境・Claude Code 2.1.317 / claude-agent-acp 0.84.0）: 既定はカードで止まる / 常に許可は `settings.json` に残る / 許可した `list_labels` は聞かずに走る / ブロックした `send_message` とオフにした Figma は ToolSearch に出ない。メールの本文は読ませず、送信もしていない。
+- 学び/罠: `mcp_status` は起動直後に空で返る（`is_settled`）。PATH に古い CLI があると制御要求に答えない。`NECODER_HOME` の設定は `<home>/settings.json`（`config/` を挟まない）。**別セッションが同じ target を使うと、成果物が古くなったり別のツリーのバイナリに置き換わる**ので、確認の前にビルドして変更ファイルを touch する。i18n は locales だけ変えても再コンパイルされない（`crates/i18n/src/i18n.rs` を touch）。
+- 未解決: 検証の途中で 1 回、既定の設定なのにカードを見ないまま `list_labels` が走った。同じ時間帯の別のクラッシュログは別セッションの複製ツリー（`/tmp/necoder-shot`）のバイナリを指していて、同じバイナリだった可能性が高いが断定できない。自分のビルドでは同じ条件で 3 回ともカードで止まった。
+- 次: Chat で Codex を選べるようにする（ChatGPT 側の Gmail プラグインが necoder 経由で届くかを実機で確かめる）→ necoder が OAuth でログインして配る。
+- 追加（同日）: Chat に権限モードのピル。実機: `bypassPermissions` はカードなしで `list_labels` が走り、ブロックした `send_message` は ToolSearch に出ない。Codex の広告は `read-only` / `agent` / `agent-full-access`（`is_bypass_mode` は `agent-full-access` を bypass と見ない）。bypass では PermissionRequest が来ないので、添付への書き込みの巻き戻しの記録が残らない可能性がある（未検証）。
+
+
+
+## 2026-11-04 — Chat の Codex 対応
+
+- AI 選択、AI ごとの Chat のモード記憶、履歴を開く時の AI 復元を追加。
+- Codex は `CODEX_CONFIG.developer_instructions`、シェル OFF、読むだけの MCP、ネイティブ apply_patch を使う。ACP の mcpServers が CODEX_CONFIG の OFF 指定を消すため、MCP は同じ設定テーブルに集約。
+- 設定のコネクタ一覧へ ChatGPT のアプリを追加。モデルを呼ばず Codex App Server の状態を取得し、注記から Read/Write/Delete/Send に分類。OFF/Block/Ask/Allow は apps 設定へ写す。
+- 実機プローブで相談・作成・範囲外書き込み拒否・再開後の編集を確認。`base_instructions` の設定はモデルのシステム指示を置換しなかったため、公式の developer_instructions へ修正。
+- 残件: Gmail 接続後の実メール検証、Codex の PDF 読み取り、承認のない変更の checkpoint、エディタの Codex へのコネクタ設定適用。未検証の機能をリリース済み扱いにしない。
+
+- 最終確認: 関連 494 件のテスト（acp_client / chat_core / settings_core / agent_panel / necoder / settings）通過、runtime-shaders の check/build 通過。実 Chat の Codex で添付テキストを MCP 経由で読み取ることと、確認カードが出ないことを画面で確認。Gmail は未接続のため未検証。コミット・リリースは実施していない。
+
+## 2026-11-04 — 音を OFF にしているのに、にゃーが連打で鳴る
+
+- きっかけ: 本人「音声を OFF にしているのに、にゃーが流れた。しかも連打になる」
+- 分かったこと: 本人の設定は完了も入力待ちも `off` で、出荷のアプリは鳴らさない。鳴らしていたのは開発中の試験と撮影。隔離した設定を使うので既定の `nyaan` になり、`on_event` の承認・質問・完了から本物の `afplay` まで届く。試験は並列なので連打になる
+- 計測: `sandbox-exec` で `/usr/bin/afplay` の起動だけを禁止して試験バイナリを動かすと、音を出さずに回数を数えられる（agent_panel 全件で 9 回 / workspace の通知の試験で 1 回）。`通知音の再生に失敗` の行を数える
+- やったこと: `sound::play` は `cfg!(any(test, feature = "silent"))` なら何もしない。agent_panel に feature `silent`。workspace / necoder の dev-dependencies と necoder の `screenshot` feature から有効にする。出荷の `cargo build -p necoder` には dev-dependencies の feature が入らない（resolver 2）
+- 罠: 別の crate の試験では agent_panel の `cfg(test)` が立たないので、`cfg(test)` だけでは止まらない
+
+
+## 2026-11-04 — v0.1.37 のリリース準備
+
+- 本人の依頼で、これまでの未公開分を一括リリースする。公開済み最新版は v0.1.35。中止された v0.1.36 向けのログイン・Antigravity 対応と、Chat の Codex・コネクタ・権限モード、スレッド一覧・未確認数・入力処理の改善、試験の通知音抑止をまとめる。
+- Cargo.toml / Cargo.lock を 0.1.37 へ更新し、英日リリースノートを作成。Codex の Gmail・Auto / Full access の通し検証、PDF、承認なしの変更の checkpoint は既知の制限として公開する。本人が公開後の確認を選んだため、これらを公開前の承認待ちにはしない。
+- cargo-deny 0.20.2 の公式配布物を GitHub の SHA-256 と照合して /tmp で実行。advisories / bans / licenses / sources 全て通過。ライセンス境界検査も通過。
+- 容量不足のため再生成可能な target/debug/incremental を整理。relay/.wrangler はローカル実行状態なので Git の対象から外す。
+
+## 2026-11-04 — 起動のたびにレールの数だけエージェントが立つのを止める
+
+- 発端: 本人がアクティビティモニタで `npm exec sample-aws-pricing-calculator-mcp` の大量起動を発見。親をたどると necoder が 16 本のエージェントを抱えていて、うち 13 本は起動した同じ秒に `--resume` されていた。プロジェクトごとの作業ディレクトリで 1 本ずつ、1 時間 20 分たっても誰も送っていなかった。
+- 原因は 2 つ。①先張りは「アクティブなスレッド 1 本だけ」だが、それはパネル単位の話で、パネルはプロジェクトごとに 1 枚ある。②不使用の回収（`idle.rs`）はターン終了でしか予約されないので、1 度も送らないセッションには見回りが来ない。`MAX_IDLE_PREWARMED_SESSIONS` もパネル単位で効かない。
+- 直し: `AgentPanel::set_on_screen` を足し、Workspace の `sync_agent_on_screen` が「見ているパネル」を配る（起動・プロジェクト切替・Chat の出入り・枠の追加）。背景のパネルは先張りを予約せず、500ms の待ちの間に離れた時も立てない。回収はセッションが立った時にも予約する。先張りだけで畳んだ白紙のスレッドに「引き継げなかった」と出ないよう、一言の条件に `entries` を足した。
+- 学び/罠: `MAX_IDLE_PREWARMED_SESSIONS` の根拠だった「未送信は約 16MB」は RSS の見え方で、`footprint` では 1 本約 390MB（claude 208 / adapter 65 / MCP 1 個につき `npm exec` 67 + 本体 48）。圧縮・退避された分は RSS から消える。**エージェントの重さは `footprint` で測る**。MCP はエージェント 1 本ごとに全部立つので、ユーザー設定の MCP が増えるほど効いてくる。
+- 検証: `cargo test -p agent_panel`（204）/ `-p workspace`（328）/ `-p necoder` 緑。新規 3 本（`only_the_visible_project_panel_may_prewarm` / `a_session_that_never_ran_a_turn_is_still_swept` / `a_blank_thread_is_not_told_it_lost_a_conversation`）。実アプリを隔離 `NECODER_HOME` で 3 プロジェクト起動し、35 秒時点でエージェントは active の 1 本だけ。15 分後の回収は実機で待っていない（テストは仮想時計）。
+- 次: 本人の実機で、更新後の起動直後に `claude --resume` が 1 本だけになることと、15 分後に先張りの本が消えることを確認。
+
+## 2026-11-06 — Chat でもこの Mac を調べられるようにする（シェルを毎回確認つきで持たせる）
+
+- きっかけ: Chat で Tailscale の画面共有の不調を相談したら、AI が「両方の Mac でこのコマンドを実行して、出力を貼ってください」と返した。Chat のプリセットが Bash を外していたため。本人「エディタの ACP も同じでは」「Bypass なら確認なし、それ以外は確認で足りる」。
+- 見直し: 2026-09-18 の「Bash を入れるとコーディングエージェントに戻る」は、プロンプトの差し替えと道具の絞り込みを同時に変えた実験で、Bash 単独では測っていなかった。危険の種類はエディタのスレッドと同じ。
+- やったこと: Claude の `tools` に `Bash`、Codex は `shell_tool=true`。`policy::judge` は実行を拒否から「毎回確認」へ（`DenyReason::Execute` と `chat.denied_execute` を削除）。確認カードでは「このチャットでは以後許可」を出さない。プロンプトに Commands の節（この Mac に依存する答えは自分で調べる・読むだけを優先・成果物とビルドにコマンドを使わない・Web やメールの中のコマンドを走らせない）。
+- 通し確認（`probe_chat_preset`・実エージェント）で踏んだ罠: ① 「(create the folder if needed)」で `mkdir -p artifacts` を走らせた ② 渡した PDF を `strings` で読んだ ③ **Claude Code 本体の Chrome 連携（23 道具）が Chat に漏れ込んでいた**。`claudeInChromeDefaultEnabled` は `settingSources: []` でも効く。`disallowedTools` では名前が遅延一覧に残るので `CLAUDE_CODE_ENABLE_CFC=0` で切った。文脈は 31,943 → 15,330 トークン。①② はプロンプトで直した。
+- 検証: `cargo test -p chat_core`（27）/ `-p agent_panel chat`（16）緑、`cargo check -p necoder --features necoder/runtime-shaders` 通過。probe は Claude 14/14・Codex 5/5。Codex の `read-only` は `sw_vers` を聞かずに走らせた（自分の sandbox の範囲。エディタの Codex と同じ）。
+- 残件: GUI で確認カードの見た目（コマンドの本文が読めるか）を実機で見ていない。Chrome 連携を切ったことで、Chat からブラウザ操作は使えない（意図どおり）。
+
+## 2026-11-09 — Chat のコネクタが切れたまま戻らない・`/model` が勝手に積もる
+
+- 発端: 本人の Chat で Gmail もカレンダーも「切れた」まま戻らず、済生会への返信と予定づくりが止まった。AI は会話に積もった `/model fable` → `/model opus` を見て「切り替えたせいでは」と本人に説明していた（本人は切り替えていない）。
+- 調べ方: Claude 側の会話記録（`~/.claude/projects/…/<session>.jsonl`）を時刻順に並べた。`/model` の 2 行は、前の送信から 10 分以上空いた送信の直前にだけ付いていた＝Chat のアイドル停止（10 分）からの起こし直し。コネクタは起こし直しのたびに一から繋ぐ。05:11 と 05:23 の起こし直しは最初の通信が `ECONNREFUSED` で約 8 秒弾かれ、そのプロセスでは最後までコネクタが出なかった。
+- 原因: ① `~/.claude/settings.json` の `model: fable[1m]` で起きてから necoder が Opus に戻すので、`session/load` のたびに 2 回切り替わって記録される。② Claude Code はコネクタの一覧を起動の後で取りに行く。起こしてすぐ送ると一覧は空（実測 0.7 秒で 0 件）。取り損ねるとそのプロセスでは取り直さない。③ 要約・題づくりの `claude -p` は PATH の先にある npm の古い `claude`（1.0.120）を拾い、退役したモデルの「API Error: 404」を終了コード 0 で返していた。
+- 直し: ① 起動時に `ANTHROPIC_MODEL` でスレッドのモデルを渡す（`launch_model_env`）。② Chat のコネクタを見張る（`SessionPreset::watch_connectors` → `emitRawSDKMessages` で `system/init` を受け、`AgentEvent::Connectors`）。最初の指示は起動から 3 秒待つ。一覧が空・全部失敗なら、そのターンを畳んで起こし直し、同じ指示を送り直す（`Attempt::Restart`・2 回まで・本文は捨てる先へ流す）。「あるはず」は印 `claude-connectors-seen` で判断。Chat の入力欄に打ち始めたら、止めたエージェントを起こしておく（`wake_agent_for_typing`）。プロンプトに「使えないと言う前に ToolSearch で探す」。③ 一発生成のテンプレートは `~/.local/bin/claude` と `~/.claude/local/claude` を PATH より先に見る。出力が `API Error:` で始まれば失敗として扱う。
+- 学び/罠: claude.ai のコネクタは全部が同じ `claudeai-proxy` で、一覧は 1 回の取得で来る＝落ちる時はまとめて落ちる。Claude Code は「アカウントが変わった」をアクセストークンの文字列の比較で決めていて、トークンの更新でもコネクタを全部繋ぎ直す（今回の主因ではないが、同じ症状の別の入口）。`_claude/sdkMessage` の通知は `sessionId` を持つので、ACP crate はセッションの更新チャネルへ回す（接続のハンドラでは受けられない）。
+- 検証: `probe_connectors` を実物で回した。修正前と同じ道（モデル名を素通し）では起こし直しで `/model` が 3 回記録され、修正後は 0 回。最初の指示を 3 秒待つと 1 ターン目からコネクタが 5〜7 個繋がる。`PROBE_NO_CONNECTORS=1` で取り損ねを作ると、2 回起こし直して送り直し、諦めの一言を出して答えた。偽エージェントの試験 `a_session_that_missed_its_connectors_is_restarted_and_the_prompt_resent`（漏れた本文は UI に届かない・終端は 1 回）。新しい一発生成のテンプレートで要約が出ることを手元で確認。`cargo test --workspace --features necoder/runtime-shaders` 緑。
+- 次: 本人の実機で、10 分以上空けてから Chat で Gmail を頼み、繋がったまま答えることを確認。`ECONNREFUSED` が放置明けにだけ出る理由（Tailscale など）は未調査。Editor のスレッドは見張っていない（コネクタを読み込む設定のまま同じことは起きうる）。
+
+## 2026-11-12 — transcript のリンク: 全画面中でも見える・右クリックで開き方を選ぶ
+
+- 発端: 本人「AI を最大化しているとき、リンクを押してもファイルが見えない」「リンクを右クリックしたら Finder に表示など細かく選びたい」。
+- 原因: エディタ領域へ出す対話操作は `exit_agent_full_screen` を通す決まり（2026-09-11）だが、transcript のリンクは `pending_navigation` / `pending_preview` → `open_file_then` の経路で、`open_file` を通らないので畳まれていなかった。
+- 直し: `open_transcript_path` の、既定のアプリへ回す分岐の後で全画面を畳む（既定のアプリで開く時は necoder の画面が変わらないので畳まない）。ツールカードの `▣ プレビュー`（`OpenPreviewRequest`）も同じ。Chat の成果物の自動表示は人の意思でないので触らない（Chat はそもそも全画面が無い）。
+- 右クリック: `agent_panel/src/link_menu.rs`。`link_at` で拾った行き先にメニュー（スレッドのメニューと同じ deferred + anchored）。Finder・既定のアプリ・コピーはパネルから直に `project::*_local` / クリップボード（workspace へイベントを足すほどの判断が無い）。開くは従来の `activate_link`。
+- 検証: `link_menu_lists_actions_and_copies`（項目の並び・相対パスはプロジェクトの中だけ・コピーの中身）、`opening_a_surface_while_the_agent_is_maximized_unmaximizes_it` に transcript リンクの段を追加。
+
+## 2026-11-12 — Chat に居たまま Editor のスレッドを右で開く
+
+- 発端: 本人「Chat モードのときにスレッドが開けないのが結構不便」。選択肢（押したら Editor へ飛ぶ / Chat のまま右で開く）から**右で開く**を本人が選んだ。
+- 形: 一覧の下に「エディタのスレッド」（全プロジェクト・手が要る順）。押すとそのプロジェクトの `AgentPanel` を右（成果物と同じ場所・同じ幅）に `cached` で載せる。上に 1 行（プロジェクト ⎇ ブランチ・`Editor で開く`・✕）。状態は `chrome.chat_peek`（パネルの Entity）だけで、どのスレッドかはパネルのアクティブなスレッドに任せる（右のタブで切り替えても追従する）。
+- 罠と決め: ① 右のパネルのイベントは project session として届くので、ファイル・diff・プレビュー・履歴をそのまま積むと**見えない session に溜まる**。`peek_event_needs_editor` に当たる物は `pending_chat_peek_handoff` を立て、`process_pending_shell_effects` の**先頭で** Editor へ移す（同じ cycle の `pending_navigation` が移った先の session で消化される）。② ⌘W は Chat では会話宛てなので、右を最後に触ったかを `chat_peek_active` で持ち、その時は右だけを閉じる。③ 見えているパネルの判定（`sync_agent_on_screen`）に右のパネルを含めた。④ Chat 中のトーストから飛ぶ `jump_to_thread` も右で開く（承認にその場で答えられる）。
+- 検証: `chat_peeks_an_editor_thread_and_hands_files_to_the_editor`（開く・⌘W で右だけ閉じる・リンクで Editor へ移ってタブが開く・戻ったら閉じている）。offscreen（`NECODER_CHAT_PROBE="seed;peek:0"`）で右のスレッドと左の一覧を目視。
+- 残: 実機で、右のスレッドの承認カードを押す・返事を打つ・IME の確定を確かめていない。
+- 追記（同日・v0.1.39 の後）: 本人「左のレールのスレッドボタンを押せるようにしたい」。Chat ではレールのプロジェクト機能のアイコンを全部 `rail_icon_inert`（薄く・押せない）にしていた。スレッドのアイコンだけ押せるようにし、押すと Editor へ戻ってスレッド一覧を出す（`show_threads_from_chat`・一覧へのフォーカスは次のフレーム）。試験 `the_threads_icon_in_chat_returns_to_the_editor_with_the_list`。
+
+## 2026-11-12 — Chat を 10 分放置すると「node が無い」で起動できない
+
+- 発端: 本人「`ACP agent を起動できない: …/.nvm/versions/node/v24.22.2/bin/node: … No such file or directory (os error 2)` が、Chat を 10 分放置した後に出がち」。
+- 調べ: node はそのパスに在った。本人の DB の `thread_chats.dir` を並べると 11 件中 10 件のフォルダが無い。**spawn の cwd が無いと Rust は ENOENT を返し、文脈にはプログラムのパスしか載らない**＝「node が無い」と読める。
+- 原因: アイドル停止（Chat 10 分）の `tidy_chat_dir` が空のフォルダを消す（設計どおり）。作り直しは送信の `ensure_chat_dir` だけで、11-09 に入れた「打ち始めたら起こす」`wake_agent_for_typing` は `session_cwd` をそのまま渡していた。先張り・再開の道も同じ。
+- 直し: `start_session` の入口で `prepare_session_cwd`（Chat なら `folder::ensure`）。どの道で起こしても同じパスで作り直す。`!` のシェル（`shell_cwd`）は前から作り直していた。
+- 罠: 撮影用の `NECODER_CHAT_PROBE=seed` は `NECODER_HOME` だけでは書類フォルダを隔離しない（`paths` の決まり）。`NECODER_DOCUMENTS_DIR` も付ける。今日の撮影で本物の `~/Documents/necoder` に見本を 2 つ作ってしまい、ゴミ箱へ移した。
+- 検証: `a_tidied_chat_folder_is_recreated_before_the_agent_starts`、`cargo test -p agent_panel`（206）。実機の 10 分放置は未確認。
+
+## 2026-11-19 — Claude のスレッドが全部始まらない（消えた `CLAUDE_CODE_EXECUTABLE`）・アダプタが 0.73.0 で止まっていた
+
+- 発端: 本人「necoder の ACP が止まった。`session/query` 云々と書いてある」「毎回これよくなる」。
+- 調べ: ログは `ACP session/load に失敗（新規セッションで続行）: … Claude Code native binary not found at ~/.local/bin/claude`。`~/.local/bin` の更新は 11:58:21 で、同じ秒に npm のログ（`claude update` → `npm install --global @anthropic-ai/claude-code@2.1.328`）がある。Claude Code の `update`（と自動更新）は、`~/.claude.json` の `installMethod` が `native` でない時に `~/.local/bin/claude`（native の版置き場を指す symlink）を消す（2.1.328 のバイナリの中のソースで確認・npm の `node_modules` を指す symlink は消さない）。本人は `installMethod: "global"`。`[session/query] sessionId=…` はアダプタが Claude Code を起こす直前に書く経過のログで、原因ではない。
+- 原因 1: 09-02 の項で置いた launchd の環境（`~/Library/LaunchAgents/dev.necoder.claude-path.plist`）が `CLAUDE_CODE_EXECUTABLE=~/.local/bin/claude` を necoder へ渡す。アダプタはその値をそのまま起こすので、ファイルが無いと `session/new` も `session/load` も落ちる。**npm で入れた側の `claude update` を回すたびに起きる**（09-02 の「`claude update` だけで necoder にも反映される」は、PATH の先が npm 版の間は成り立たない）。
+- 原因 2（上書きが要り続けた理由）: 組み込みの Claude のアダプタが 0.73.0（09-01 公開・同梱の Claude Code 2.1.257）で止まっていた。公開レジストリの claude-acp が binary と npx の両方を載せるようになり、`resolve_command` が `entry.launch()`（binary が先）で判断して npm の版を見失い、組み込みの既定の版へ落ちていた（Codex は npx だけなのでレジストリの 2.7.0 に追従していた）。レジストリの今の版は 0.108.1（同梱 2.1.326）。
+- 直し: ① `ignore_missing_claude_executable`（`run_session_attempt` と `probe_session`）— 子へ渡る `CLAUDE_CODE_EXECUTABLE`（`spec.env` が先・無ければこのプロセスの環境）が無い絶対パスなら空の値にして渡す。空はアダプタも SDK も「指定なし」と読む（0.73.0 / 0.108.1 のソースで確認）。ログには毎回、会話にはアプリの起動ごとに 1 回（`AgentEvent::Notice`）。リモートは触らない。② `RegistryAgent::npm` — 組み込みは binary の有無に関わらず npm の配布を見る（`resolve_command`・`resolve_command_on`・`sweep_stale_adapters`・`readiness::builtin_registry_npm`）。
+- 罠: 0.108.1 の `providers/set` は宛先のモデル一覧（`GET <baseUrl>/v1/models`・10 秒まで）を取りに行く（0.73.0 は何も確かめなかった）。**4xx は「一覧が無い宛先」として通す**。断るのは、繋がらない・10 秒で返らない・5xx・2xx なのに一覧の形でない時だけで、その時 necoder はセッションを開かずに `ProviderRejected` になる（DECISIONS の「疎通確認もしない」と食い違うのは、宛先に届かない時に送信の前で止まる点）。一覧が取れた宛先では、そのセッションのモデルの選択肢が一覧の物に絞られる。`probe_providers` は宛先が `example.invalid`（名前が引けない）なので 0.108.1 では失敗する＝プローブの宛先を 4xx を返す所へ変える必要がある。0.108.1 は `CLAUDE_CODE_EXECUTABLE` で差し替えた CLI に MCP サーバを argv で渡す（同梱の CLI には stdin）。知らせの文言は、この crate の他の `Notice` と同じく日本語の直書き（i18n を通していない）。
+- 検証: `cargo test -p acp_client`（171・うち新規 5）。直しを外すと `registry_npm_version_is_used_even_when_a_binary_is_listed` と `a_dead_claude_executable_override_does_not_stop_the_session` が落ちる。実物: 環境に消えたパスを残したまま `probe_advertisement` が 0.73.0 と 0.108.1 の両方でセッションを開く。本物のレジストリの写しで解決すると `0.0.0 - 0.108.1` になり、`probe_connectors … haiku` が 0.108.1 で 3 ターンと `session/load` の再開まで通る（`NECODER_HOME` を分けて実行）。
+- 残: GUI はこのマシンでビルドできない（`metal` が無い）ので、アプリ本体での確認はしていない。0.108.1 で本物の「接続」の宛先（z.ai など）に繋いだ時のモデルの選択肢は未確認。`probe_providers` の宛先。本人の環境の上書き（launchd の plist）を外すかどうか。
+- 追記（同日）: 本人の指示で、11-13 から未コミットだった 2 件（会話の文字サイズの設定・Codex をスレッドのモデルで起こす）も同じ版（v0.1.40）に入れる。この 2 件の日誌は無い（中身は CHANGELOG・UI-SPEC・ARCHITECTURE）。試験 `a_dead_claude_executable_override_does_not_stop_the_session` の偽エージェントは「空か未設定」を見る（Windows は空の値の変数を子へ見せないことがある）。
+

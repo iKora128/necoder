@@ -79,6 +79,8 @@ agent:
   connection_key_unreadable: "Couldn't read the key of connection \"%{connection}\" from the keychain: %{reason}"
   connection_provider_rejected: "Not starting because the agent rejected connection \"%{connection}\": %{reason}"
   connection_task_env_skipped: "This session carries a connection, so .necoder/task.env was not allowed to set %{names}"
+  connectors_reconnecting: "Gmail and the other connectors were not connected, so Claude is restarting and sending your message again"
+  connectors_unavailable: "Could not connect to Gmail and the other connectors. This reply was made without them; wait a moment and send again"
   pill_connection: "Connection: %{connection} (the agent runs on this plan's API; change it in Settings › Connections)"
   err_agent_lookup: "Could not look up the agent (check the connection, then resume): %{message}"
   err_launch_not_in_registry: "%{id} isn't in the ACP registry (refresh it from Settings → AI agents → Add agent)"
@@ -121,6 +123,11 @@ agent:
   auth_reconnect_resend: Reconnect and resend
   auth_reconnect: Reconnect
   auth_dismiss: Dismiss
+  auth_login_title: ● Sign-in required
+  auth_login_choose: "%{agent} needs you to sign in. Choose how to sign in"
+  auth_login_running: "Signing in with %{method}. Continue in your browser"
+  auth_login_open_browser: Open in browser
+  auth_login_cancel: Cancel
   permission_files: "%{title} (%{n} files)"
   done: Done %{elapsed}
   done_touched: Done %{elapsed} · touched %{n} files
@@ -148,9 +155,6 @@ agent:
   state_done: Done
   state_done_interrupted: Interrupted
   state_idle: Idle
-  rollup_working: "%{n} working"
-  rollup_blocked: "%{n} waiting"
-  rollup_done: "%{n} done"
   empty: No threads (＋ / %{key} to start)
   checkpoint_row: checkpoint — %{label} (click to restore this point)
   context_filter: Filter by file name…
@@ -383,9 +387,20 @@ cmd:
   show_inbox: "Notifications: Show history"
   show_resources: "Resources: Memory and processes"
   show_cleanup: "Tasks: Clean up…"
+attention:
+  waiting: Waiting for you
+  unread: "Unread %{n}"
+  working: "Working %{n}"
+  next_tip: Next thread to check
 herd:
-  empty: No agents running
-  files_of: "Files · %{name}'s worktree"
+  title: Threads
+  filter_all: "All %{n}"
+  filter_to_check: "To check %{n}"
+  group_total: "%{n} total"
+  waiting_tip: "Waiting for you: %{n}"
+  unread_tip: "Unread: %{n}"
+  none_to_check: Nothing to check
+  empty: No threads yet
   mute: Mute this agent (no toasts / no completion sound)
   unmute: Unmute
 control:
@@ -727,7 +742,8 @@ rail:
   fleet: Fleet mode
   git: Source control  %{key}
   todos: Todo board
-  threads: AI threads (all projects)
+  threads: Threads (all workspaces)
+  threads_from_chat: "Threads (back to the Editor with the list)"
   fleet_sidebar: Fleet sidebar (Tasks)
   agent: Toggle AI agent panel
   terminal: Terminal  %{key}
@@ -737,7 +753,6 @@ titlebar:
   chat: Chat
   editor: Editor
   mode_tip: Switch between Editor and Fleet
-  attention_tip: "%{n} need you"
   fleet: Fleet
 settings:
   pref_agent_idle_stop: Stop unused agents after (minutes)
@@ -753,8 +768,43 @@ settings:
   chat_idle_stop_sub: 0 = never
   chat_instructions: Custom instructions (apply to every chat)
   chat_instructions_none: None (set chat.instructions in settings.json)
-  mcp_claude_connectors: Load claude.ai connectors into Claude threads
-  mcp_claude_connectors_sub: "Off makes the first reply faster"
+  connectors_heading: Connectors
+  connectors_sub: Services and tools your AI can use, all in one place. Changes apply to new threads.
+  connectors_chat: Use connectors in Chat
+  connectors_chat_sub: Use Gmail, other services, and MCP servers you turned on from Chat conversations
+  connectors_editor: Use connectors in editor threads
+  connectors_editor_sub: Off makes the first reply faster
+  connectors_services: Services
+  connectors_checking: Checking…
+  connectors_recheck: Check again
+  connectors_failed: "Could not check connectors. Make sure Claude Code is installed and signed in."
+  connectors_empty: No connectors yet. You can add them on claude.ai.
+  connectors_connected: "Connected in Claude · %{count} tools"
+  connectors_needs_login: Sign-in required
+  connectors_pending: Connecting…
+  connectors_unavailable: Could not connect
+  connectors_login: Connect on claude.ai
+  connectors_manage: Manage on claude.ai
+  connectors_detail_sub: "%{host} · %{count} tools"
+  connectors_available_ai: Available AI
+  connectors_codex_tools: "Connected in Codex · %{count} tools"
+  connectors_codex_manage: "Manage in ChatGPT"
+  connectors_codex_connected: "Connected to your ChatGPT account"
+  connectors_claude_connected: Connected with your Claude account
+  connectors_permissions: Tool permissions
+  connectors_permissions_sub: Applies to Chat and Claude threads
+  connectors_access_read: Read
+  connectors_access_read_sub: Search, read, and list
+  connectors_access_write: Create and change
+  connectors_access_write_sub: Create, edit, and organize
+  connectors_access_delete: Delete
+  connectors_access_delete_sub: Remove, or changes that are hard to undo
+  connectors_access_send: Send outside
+  connectors_access_send_sub: "Actions that reach other people, like sending, replying to, or forwarding mail"
+  connectors_level_allow: Always allow
+  connectors_level_ask: Ask
+  connectors_level_block: Block
+  connectors_note: "Everything starts on Ask. Choosing Always allow on a confirmation card changes this setting."
   title: Settings
   agents_heading: AI Agents
   agents_sub: "Agents you can use now are listed first, followed by the ones you can set up. Setting one up is just a few clicks."
@@ -1042,6 +1092,8 @@ settings:
   pref_update_check_sub: When off, the AI agent list isn't refreshed automatically either
   pref_reduce_motion: Reduce motion
   pref_font_size: Font size
+  pref_agent_user_font_size: "Your message font size (px)"
+  pref_agent_font_size: "AI response font size (px)"
   pref_tab_size: Tab width
   pref_terminal_font_size: Terminal font size
   pref_terminal_scrollback: Terminal scrollback
@@ -1462,6 +1514,7 @@ terminal:
   command_start: "▶ necoder: running %{command}"
   command_success: "[Done] Go back to necoder Settings for the next step (you can close this tab)"
   command_failure: "[Failed] That did not work. Check the messages above and press the button again"
+  remote_open_failed: "Could not open a terminal on the host: %{error}"
   quick_tip: "Quick commands (quick_commands in settings.json)"
   tab_title: Terminal %{n}
   rename_title: Terminal name
@@ -1771,7 +1824,7 @@ ssh:
   test_ok: "Connected to %{host} (%{ms} ms)"
   connect_failed: "Cannot connect to %{host}"
   failure_details: SSH connection log
-  hint_host_key_unknown: "The host key was not confirmed. For a new host, check the fingerprint in the prompt and answer yes (running ssh %{host} once in a terminal does the same)"
+  hint_host_key_unknown: "Connect was not chosen for this new host. Open it again, check the key fingerprint shown, then press Connect (running ssh %{host} once in a terminal and answering yes does the same)"
   hint_host_key_changed: "The key of %{host} has changed (rebuilt, or someone is impersonating it). Only if you know it was rebuilt, run ssh-keygen -R %{host} in a terminal and open it again"
   hint_authentication: "The key or password was rejected. Add your key to ssh-agent (on macOS, ssh-add --apple-use-keychain ~/.ssh/id_ed25519 keeps the passphrase in Keychain), or check IdentityFile in ~/.ssh/config and authorized_keys on the server"
   hint_too_many_keys: "Too many keys were tried. Add IdentityFile and IdentitiesOnly yes to Host %{host} in ~/.ssh/config so only one key is offered"
@@ -1780,10 +1833,26 @@ ssh:
   hint_timed_out: "No response. Check the network, VPN and firewall, and the host name and port"
   hint_bad_permissions: "OpenSSH ignores ~/.ssh because its permissions are too open. Run chmod 700 ~/.ssh and chmod 600 ~/.ssh/config (and 600 for keys)"
   hint_negotiation: "The server offers no algorithm in common (an old sshd). Add the algorithms it offered (KexAlgorithms / HostKeyAlgorithms) to Host %{host} in ~/.ssh/config"
+  hint_deploy_version: "The server sent to the host does not match this necoder (server: %{actual}, needed: %{expected}). Delete any old server under ~/.local/share/necoder/remote/artifacts, or reinstall necoder, then open the project again"
+  hint_deploy_checksum: "The server file arrived damaged on the host (SHA-256 mismatch). Open the project again. If it keeps happening, check free space on %{host} and the network"
+  hint_deploy_decompress: "The host could not unpack the server file. Open the project again. If it keeps happening, check free space on %{host}"
+  hint_deploy_install: "Could not place the server on %{host}. Check free space and write permission for ~/.local/share/necoder"
 askpass:
+  host_key_title: You haven't connected to this host before
+  host_key_host: Host
+  host_key_fingerprint: Fingerprint
+  host_key_body: "This is the one-time check that the server is the one you expect. Compare the fingerprint with the value from the server's admin or console before connecting. Once you connect, it is saved to known_hosts and you won't be asked again."
+  host_key_accept: Connect
+  host_key_reject: Cancel
+  host_key_hint: "Enter to connect, Escape to cancel"
+  confirm_title: SSH confirmation
+  confirm_yes: "Yes"
+  confirm_no: "No"
+  confirm_hint: "Enter for Yes, Escape for No"
   hint: Enter to send, Escape to cancel (nothing is stored)
   hint_click: Click the field to start typing
   passphrase_tip: "To stop being asked every time, run %{command} once in a terminal (it hands the key to ssh-agent)"
+  passphrase_tip_windows: "To stop being asked every time, run Get-Service ssh-agent | Set-Service -StartupType Automatic -PassThru | Start-Service once in an administrator PowerShell, then run %{command} (the Windows ssh-agent is stopped by default)"
   retry: "Authentication failed (attempt %{attempt})"
   cancelled: Input cancelled
   err_busy: Another SSH prompt is waiting
@@ -1929,8 +1998,9 @@ chat:
   preview: Preview
   preview_tip: Open in preview
   allow_in_this_chat: Always allow in this chat
+  connector_always_allow: Always allow
+  denied_connector: "%{tool} is blocked. You can change this in Connectors settings"
   denied_write: "Refused a write outside this chat's folder and attachments: %{path}"
-  denied_execute: Refused to run a command (Chat has no shell)
   err_folder: "Could not prepare the chat folder: %{message}"
   err_no_documents: Could not locate the Documents folder (set chat.directory in settings)
   no_project: no project
@@ -1938,6 +2008,9 @@ chat:
   search_placeholder: Search chats
   no_results: No chats match
   agents_running: "Running %{n} / %{total}"
+  editor_threads: Editor threads
+  peek_open_in_editor: Open in Editor
+  peek_close: Close
   group_pinned: Pinned
   group_today: Today
   group_yesterday: Yesterday
@@ -2026,7 +2099,7 @@ ports:
   open: Open
   stop: Stop
   stop_failed: "Could not stop pid %{pid}: it already exited or is not a process inside necoder"
-  unsupported: Not available on this OS yet (macOS / Linux)
+  unsupported: "Listing this computer's ports isn't available on this OS yet (macOS / Linux). Ports on SSH hosts work"
   remote_heading: "Remote · %{host}"
   remote_empty: "No listening ports on the host"
   remote_other_user: Another user's process

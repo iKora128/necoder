@@ -58,8 +58,8 @@ mod explorer_controller;
 mod explorer_view;
 mod fleet_stage;
 mod fleet_view;
-mod new_task_dialog;
 mod image_view;
+mod new_task_dialog;
 mod pdf_view;
 mod remote_control;
 mod web_preview_view;
@@ -71,9 +71,11 @@ pub(crate) use web_preview_view::{
     WebPreviewView,
 };
 mod about;
+mod attention;
 mod cleanup;
 mod conflicts;
 mod editor_manners;
+mod font_settings;
 mod git_controller;
 mod git_view;
 mod herd_view;
@@ -85,17 +87,16 @@ mod notifications;
 mod overlays;
 mod ports;
 mod quit_guard;
-mod resources;
 mod rail;
 mod rail_view;
 mod remote_connection;
 mod remote_ssh;
 mod remote_transfer;
+mod resources;
 mod shortcut_sheet;
 mod ssh_register;
-mod system_notifications;
-mod font_settings;
 mod statusbar_items;
+mod system_notifications;
 mod terminal_colors;
 mod terminal_float;
 mod terminal_rename;
@@ -104,12 +105,12 @@ mod terminal_tabs;
 mod usage_view;
 mod worktree_delete;
 pub use control_ipc::control_socket_path;
-pub use keep_awake::install_keep_awake;
 pub use font_settings::install_font_settings;
-pub use terminal_settings::install_terminal_settings;
+pub use keep_awake::install_keep_awake;
 pub(crate) use quit_guard::intercept_window_close;
 pub use quit_guard::{quit_now, request_quit, AppStorage};
 pub use system_notifications::install_agent_notifications;
+pub use terminal_settings::install_terminal_settings;
 // 制御 IPC の足回り（unix socket / 名前付きパイプ）。CLI 側（necoder の fleet.rs）も使う。
 pub use control_transport::{ControlListener, ControlStream};
 mod captain;
@@ -1160,6 +1161,40 @@ pub struct TaskSpace {
     pub captain_origin: bool,
 }
 
+/// worktree について git に聞く事実（[`TaskSpace`] の素）。読むのは I/O なので背景で行う。
+pub(crate) struct WorktreeGitFacts {
+    repository_id: String,
+    head: Option<String>,
+    linked: bool,
+    /// Task のブランチ（`task/*`・指定されていればそれ）。
+    branch: Option<String>,
+}
+
+impl WorktreeGitFacts {
+    /// **I/O あり**（SSH 先なら往復）。UI スレッドで呼ばない。
+    pub(crate) fn read(host: &dyn host::Host, root: &Path, branch: Option<&str>) -> Self {
+        let repository_id = project::repository_id_on(host, root);
+        let head = project::git_head_oid_on(host, root);
+        // `task/*` の自動判定は linked worktree に限る。本体チェックアウトでエージェントが一時的に
+        // `task/*` を checkout しただけで Task 扱い＝レールから消え、＋ で開き直しても隠れた枠へ
+        // 切り替わるだけになっていた（2026-09-26 ユーザー報告）。
+        // linked か は統合先の選び方（`linked`）にも使うので 1 回だけ聞く。
+        let linked = project::is_linked_worktree_on(host, root);
+        let branch = branch.map(str::to_string).or_else(|| {
+            linked
+                .then(|| project::git_current_branch_on(host, root))
+                .flatten()
+                .filter(|branch| branch.starts_with("task/"))
+        });
+        Self {
+            repository_id,
+            head,
+            linked,
+            branch,
+        }
+    }
+}
+
 impl TaskSpace {
     fn is_integration(&self) -> bool {
         self.kind == SpaceKind::Integration
@@ -1200,21 +1235,21 @@ impl TaskSpace {
         }
     }
 
+    /// **I/O あり**（git に 4 回聞く・SSH 先なら往復）。remote の worktree では UI スレッドで呼ばず、
+    /// 背景で [`WorktreeGitFacts::read`] してから [`Self::from_git_facts`] する。
     fn for_worktree(worktree: &Worktree, branch: Option<&str>) -> Self {
-        let repository_id = project::repository_id_on(worktree.host().as_ref(), worktree.root());
-        let head = project::git_head_oid_on(worktree.host().as_ref(), worktree.root());
-        // `task/*` の自動判定は linked worktree に限る。本体チェックアウトでエージェントが一時的に
-        // `task/*` を checkout しただけで Task 扱い＝レールから消え、＋ で開き直しても隠れた枠へ
-        // 切り替わるだけになっていた（2026-09-26 ユーザー報告）。
-        // linked か は統合先の選び方（`linked`）にも使うので 1 回だけ聞く。
-        let host = worktree.host();
-        let linked = project::is_linked_worktree_on(host.as_ref(), worktree.root());
-        let detected_branch = branch.map(str::to_string).or_else(|| {
-            linked
-                .then(|| project::git_current_branch_on(host.as_ref(), worktree.root()))
-                .flatten()
-                .filter(|branch| branch.starts_with("task/"))
-        });
+        let facts = WorktreeGitFacts::read(worktree.host().as_ref(), worktree.root(), branch);
+        Self::from_git_facts(worktree, facts)
+    }
+
+    /// [`WorktreeGitFacts::read`]（背景で読んだ git の事実）から組み立てる。I/O は無い＝UI スレッドでよい。
+    fn from_git_facts(worktree: &Worktree, facts: WorktreeGitFacts) -> Self {
+        let WorktreeGitFacts {
+            repository_id,
+            head,
+            linked,
+            branch: detected_branch,
+        } = facts;
         let is_task = detected_branch.is_some();
         let title = detected_branch
             .as_deref()
@@ -1403,6 +1438,16 @@ struct ChromeState {
     chat_accent: Option<Hsla>,
     /// 復元: 最後に見ていたチャット。初めて Chat を開いた時に 1 度だけそこへ戻る。
     chat_restore: Option<String>,
+    /// Chat の右で開いている Editor のスレッド（そのプロジェクトの Agent パネル。None = 閉）。
+    /// Chat を離れずに進みを見る・承認する・返事を打つための窓（2026-11-12 本人要望）。
+    chat_peek: Option<Entity<AgentPanel>>,
+    /// 最後に触った面が右のスレッドか（⌘W の宛先。会話・成果物を押すと外れる）。
+    chat_peek_active: bool,
+    /// 右のスレッドからエディタ領域を使う操作（ファイル・diff・履歴・⤢）が来た: そのプロジェクトの
+    /// Editor へ移ってから処理する。パネルのイベントには Window が無いので次の effect cycle で。
+    pending_chat_peek_handoff: Option<Entity<AgentPanel>>,
+    /// Chat の一覧の「エディタのスレッド」を畳んでいるか（この起動の間だけ）。
+    chat_editor_threads_collapsed: bool,
     /// このターンでエージェントが触ると予告したファイル（ターン終了時に取り込む）。
     chat_touched: Vec<PathBuf>,
     /// 復元で Chat モードへ入る予約（window のある描画で消化）。
@@ -1493,6 +1538,8 @@ struct ChromeState {
     /// 編隊モードの herd で solo（Integration リポジトリ）のスレッド群を展開しているか。
     /// **既定 false = 畳む**（編隊では Task が主役・2026-07-24 ユーザー指摘）。見出しクリックで切替。
     herd_solo_expanded: bool,
+    /// スレッド一覧を確認待ち（あなた待ち + 未確認）だけに絞っているか。
+    herd_to_check: bool,
     /// Task の表示名をダブルクリックで改名中（herd 見出し / セルヘッダ）。スレッドタブの改名と同型。
     task_renaming: Option<TaskRenaming>,
     /// 端末のタブの改名（O24・ダブルクリック）。
@@ -1546,11 +1593,6 @@ struct ChromeState {
     /// 相対時刻（開始/最終入力の「N分前」）を編隊・herd 表示中だけ更新する 30 秒時計が稼働中か
     /// （多重起動防止。両方閉じたら次 tick で自停止＝idle 予算を守る・M14）。
     fleet_clock: bool,
-    /// フッターのニュース欄（稼働ロールアップ）で今見せているシグナルの番号。2件以上ある間だけ
-    /// タイマーで進めて順に切り替える（複数の実行中がちゃんと全部見えるように・2026-08-04）。
-    rollup_index: usize,
-    /// ニュース欄の回転タイマーが稼働中か（多重起動防止。2件未満で次 tick 自停止＝idle 予算を守る）。
-    rollup_ticker: bool,
     settings_view: Entity<settings::SettingsView>,
     pending_settings_command: Option<(String, String)>,
     /// 設定画面の「settings.json を開く」。subscription は Window を持たないため effect cycle 末尾で処理。
@@ -1601,6 +1643,14 @@ struct ChromeState {
     /// Workspace コンテキストへ足すと Editor コンテキストより浅く負ける。**本物のフォーカスを
     /// レールへ渡してエディタを dispatch 経路から外す**のが唯一の筋（`on_rail_key_down`）。
     rail_focus: FocusHandle,
+    /// スレッド一覧のキーの宛先（↑↓ でスレッドを切り替える）。
+    threads_focus: FocusHandle,
+    /// スレッド一覧の枠の list（見えている枠だけ描く）。
+    herd_list: gpui::ListState,
+    /// list に伝え済みの枠の並び。描画中に比べて、変わった枠だけ測り直す。
+    herd_list_shape: std::cell::RefCell<Vec<herd_view::HerdGroupShape>>,
+    /// 選んでいる行の位置（見えていなければスクロールする）。
+    herd_current_row_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
 }
 
 struct WorkspaceOverlays {
@@ -2067,6 +2117,7 @@ impl Workspace {
     /// effect cycle の末尾へまとめて送る。これにより root Render は状態変更や I/O を行わない。
     fn has_pending_shell_effects(&self) -> bool {
         self.chrome.pending_agent_full_screen_toggle
+            || self.chrome.pending_chat_peek_handoff.is_some()
             || self.chrome.pending_settings_command.is_some()
             || self.chrome.pending_open_settings_json
             || !self.chrome.pending_external_open.is_empty()
@@ -2093,6 +2144,10 @@ impl Workspace {
     }
 
     fn process_pending_shell_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 先頭で: Editor へ移った後の session に、同じ effect cycle の pending_navigation 等が効く。
+        if let Some(panel) = self.chrome.pending_chat_peek_handoff.take() {
+            self.hand_chat_peek_to_editor(panel, window, cx);
+        }
         // 窓を持たない経路（パネルのイベント）で開いた入力欄・閉じた後の戻り先へフォーカスを渡す。
         if let Some(focus) = self.chrome.focus_next_frame.take() {
             window.focus(&focus, cx);
@@ -2443,7 +2498,6 @@ impl Render for Workspace {
         if self.window_active && (self.chrome.fleet_mode || self.chrome.show_herd) {
             self.ensure_fleet_clock(cx);
         }
-        self.ensure_rollup_ticker(cx); // フッターのニュース欄を複数稼働時に順送りする（自停止）
         self.sync_native_view_visibility(window, cx);
         // 作業面の出入りで Agent パネルの chrome を合わせる（面を切り替える入口が複数あるので、
         // 呼び出し側に配らず毎 render で 1 箇所に集める＝上の native view と同じ流儀）。
@@ -2672,7 +2726,9 @@ impl Render for Workspace {
             // statusbar やタブ列の空き地のような「押せるだけでフォーカスを取らない面」を押した後も
             // ↑/↓ がプロジェクトを動かし続けるのを防ぐ（フォーカスの迷子を作らない）。
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                if this.chrome.rail_focus.is_focused(window) {
+                if this.chrome.rail_focus.is_focused(window)
+                    || this.chrome.threads_focus.is_focused(window)
+                {
                     this.focus_session_surface(false, false, window, cx);
                     cx.notify(); // レールの面（bg2）を元に戻す
                 }
@@ -2726,7 +2782,7 @@ impl Render for Workspace {
                     .when(self.chrome.show_left, |element| {
                         // 左カラムは herd / Todo ボード / git パネル / エクスプローラを切替（排他）。
                         let column = if self.chrome.show_herd {
-                            self.render_herd_sidebar(cx)
+                            self.render_herd_sidebar(window, cx)
                         } else if self.todo_panel.read(cx).open {
                             self.render_todo_board(cx)
                         } else if self.git_panel_open(cx) {
@@ -2861,6 +2917,69 @@ mod tests {
 
     /// 開いた後に `git init` されたフォルダ: git の状態を読み直すとリポジトリ ID が git の値に揃う
     /// （root の代用のままだと、後で切った Task が別リポジトリ扱いになり系譜から外れる）。
+    /// 先張りはプロジェクトごとのパネル全部ではなく、見ている 1 枚だけに許す。全部に許すと、起動の
+    /// たびにレールの数だけエージェントが立つ（2026-11-04: 13 プロジェクトで 13 本・約 5GB）。
+    #[gpui::test]
+    fn only_the_visible_project_panel_may_prewarm(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "necoder_workspace_on_screen_{}_{}",
+            std::process::id(),
+            agent_panel::now_unix_ms()
+        ));
+        let roots: Vec<PathBuf> = ["a", "b", "c"].iter().map(|name| root.join(name)).collect();
+        for path in &roots {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let settings_path = root.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false}"#,
+        )
+        .unwrap();
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+
+        let (workspace, cx) = cx
+            .add_window_view(|_window, cx| Workspace::new(roots.clone(), Theme::dark(), None, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            for session in workspace.project_sessions.sessions.iter_mut() {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            let on_screen = |workspace: &Workspace, cx: &App| -> Vec<bool> {
+                workspace
+                    .project_sessions
+                    .sessions
+                    .iter()
+                    .map(|session| session.agent_panel.read(cx).is_on_screen())
+                    .collect()
+            };
+            assert_eq!(
+                on_screen(workspace, cx),
+                vec![true, false, false],
+                "起動直後は active だけ"
+            );
+            workspace.switch_project(2, window, cx);
+            assert_eq!(
+                on_screen(workspace, cx),
+                vec![false, false, true],
+                "切り替えたら行き先だけ"
+            );
+            workspace.set_chat_mode(true, window, cx);
+            assert_eq!(
+                on_screen(workspace, cx),
+                vec![false, false, false],
+                "Chat の間はプロジェクトのパネルを見ていない"
+            );
+            workspace.set_chat_mode(false, window, cx);
+            assert_eq!(
+                on_screen(workspace, cx),
+                vec![false, false, true],
+                "Chat を抜けたら戻る"
+            );
+        });
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[gpui::test]
     fn repository_id_follows_git_init_after_opening(cx: &mut gpui::TestAppContext) {
         let base = std::env::temp_dir().join(format!(
@@ -4443,6 +4562,16 @@ mod tests {
                 !workspace.chrome.agent_full_screen,
                 "ファイルを開いたら全画面は畳む"
             );
+
+            // transcript のリンク（2026-11-12 報告: 全画面のまま押しても何も見えなかった）。
+            workspace.toggle_agent_full_screen_state(window, cx);
+            assert!(workspace.chrome.agent_full_screen);
+            let active = workspace.project_sessions.active;
+            workspace.open_transcript_path(active, file.clone(), Some(1), None, cx);
+            assert!(
+                !workspace.chrome.agent_full_screen,
+                "transcript のリンクを押したら全画面は畳む"
+            );
         });
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4500,6 +4629,72 @@ mod tests {
             workspace.agent_panel.read(cx).statuses().len()
         });
         assert_eq!(after, 1, "AI 全画面でも ⌘W はスレッドタブを閉じる");
+
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            for session in workspace.project_sessions.sessions.iter_mut() {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Agent タブの入力欄で ⌘T = 新しいスレッド（⌘W で閉じるのと対）。入力欄は Editor なので、
+    /// エディタの ⌘T（ワークスペースのシンボル検索）に取られないことを実際のキー配送で確かめる。
+    #[gpui::test]
+    fn cmd_t_in_the_agent_composer_opens_a_new_thread(cx: &mut gpui::TestAppContext) {
+        let root = std::env::temp_dir().join(format!("necoder_agent_cmd_t_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false}"#,
+        )
+        .unwrap();
+        cx.update(|cx| {
+            settings::init(Some(settings_path), None, cx);
+            let bindings = keymap_core::load_bindings(keymap_core::DEFAULT_KEYMAP_JSON, cx)
+                .expect("既定 keymap がロードできる");
+            cx.bind_keys(bindings);
+        });
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(vec![root.clone()], Theme::dark(), None, cx)
+        });
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            for session in workspace.project_sessions.sessions.iter_mut() {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace.chrome.show_right = true;
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .agent_panel
+                .update(cx, |panel, cx| panel.focus_composer(window, cx));
+        });
+        cx.run_until_parked();
+        let threads = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.agent_panel.read(cx).statuses().len()
+            })
+        };
+        let before = threads(&workspace, cx);
+
+        cx.simulate_keystrokes("cmd-t");
+        assert_eq!(
+            threads(&workspace, cx),
+            before + 1,
+            "入力欄の ⌘T で新しいスレッドが開く"
+        );
+        assert!(
+            workspace.read_with(cx, |workspace, _| workspace.overlays.picker.is_none()),
+            "シンボル検索のピッカーは開かない"
+        );
 
         workspace.update_in(cx, |workspace, _window, _cx| {
             for session in workspace.project_sessions.sessions.iter_mut() {
@@ -5176,6 +5371,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Chat の右で Editor のスレッドを開く（2026-11-12）。⌘W は右だけを閉じ、ファイルを開く操作は
+    /// そのプロジェクトの Editor へ移ってから行う。Chat を抜けたら右は残らない。
+    #[gpui::test]
+    fn chat_peeks_an_editor_thread_and_hands_files_to_the_editor(cx: &mut gpui::TestAppContext) {
+        let (root, workspace, cx) = chat_workspace(cx, "peek");
+        let source = root.join("project/main.rs");
+        std::fs::write(&source, "fn main() {}\n").unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let project_panel = workspace.project_sessions.sessions[0].agent_panel.clone();
+            workspace.set_chat_mode(true, window, cx);
+            let chat_panel = workspace.agent_panel.clone();
+
+            workspace.open_chat_peek(project_panel.clone(), 0, window, cx);
+            assert_eq!(workspace.chrome.chat_peek.as_ref(), Some(&project_panel));
+            assert!(workspace.chat_mode(), "Chat に居たまま");
+
+            // ⌘W は右のスレッドだけを閉じる（チャットもスレッドも閉じない）。
+            let chat_threads = chat_panel.read(cx).statuses().len();
+            let project_threads = project_panel.read(cx).statuses().len();
+            workspace.close_tab(&CloseTab, window, cx);
+            assert!(workspace.chrome.chat_peek.is_none());
+            assert_eq!(chat_panel.read(cx).statuses().len(), chat_threads);
+            assert_eq!(project_panel.read(cx).statuses().len(), project_threads);
+
+            // 右のスレッドのリンク → そのプロジェクトの Editor でファイルが開く。
+            workspace.open_chat_peek(project_panel.clone(), 0, window, cx);
+            workspace.on_panel_event(
+                project_panel.clone(),
+                &agent_panel::PanelEvent::OpenPathRequest {
+                    path: source.clone(),
+                    line: Some(1),
+                    column: None,
+                },
+                cx,
+            );
+            assert!(
+                workspace.chat_mode(),
+                "移るのは window のある effect cycle で"
+            );
+            workspace.process_pending_shell_effects(window, cx);
+            assert!(!workspace.chat_mode(), "Editor へ移った");
+            assert_eq!(workspace.project_sessions.active, 0);
+            assert!(workspace.chrome.chat_peek.is_none());
+            assert!(
+                workspace.chrome.show_right,
+                "スレッドは右のドックに見えている"
+            );
+        });
+        // 読み込みは背景（open_file_then）。
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                workspace.tabs.iter().any(|tab| tab.path == source),
+                "ファイルはプロジェクト側のタブに開いた"
+            );
+            // Chat へ戻ったら右は閉じている（前に開いていた物を勝手に出さない）。
+            workspace.set_chat_mode(true, window, cx);
+            assert!(workspace.chrome.chat_peek.is_none());
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Chat のレールのスレッドのアイコンは押せる: Editor へ戻り、左にスレッド一覧が出る（2026-11-12）。
+    #[gpui::test]
+    fn the_threads_icon_in_chat_returns_to_the_editor_with_the_list(cx: &mut gpui::TestAppContext) {
+        let (root, workspace, cx) = chat_workspace(cx, "threads_icon");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_chat_mode(true, window, cx);
+            workspace.show_threads_from_chat(window, cx);
+            assert!(!workspace.chat_mode());
+            assert!(workspace.herd_column_visible(cx));
+            // もう一度押しても一覧は畳まない（トグルではない）。
+            workspace.set_chat_mode(true, window, cx);
+            workspace.show_threads_from_chat(window, cx);
+            assert!(workspace.herd_column_visible(cx));
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Chat で開いたタブは Chat の session のもの。プロジェクトの枠（復元されるタブの並び）を汚さない。
     #[gpui::test]
     fn chat_tabs_never_leak_into_the_project_slot(cx: &mut gpui::TestAppContext) {
@@ -5323,7 +5597,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let settings_path = root.join("settings.json");
-        std::fs::write(&settings_path, r#"{"onboarded":true,"agent_prewarm":false}"#).unwrap();
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false}"#,
+        )
+        .unwrap();
         cx.update(|cx| {
             settings::init(Some(settings_path), None, cx);
             // Esc（`editor::Cancel`）を実キーで通すため既定 keymap を張る。
@@ -5363,7 +5641,10 @@ mod tests {
         cx.run_until_parked();
 
         workspace.update_in(cx, |workspace, window, cx| {
-            assert!(workspace.chrome.new_task.is_some(), "＋ Task のクリックでダイアログが開く");
+            assert!(
+                workspace.chrome.new_task.is_some(),
+                "＋ Task のクリックでダイアログが開く"
+            );
             assert!(
                 workspace.new_task_input_focused(window, cx),
                 "ダイアログは出ているのに入力欄にフォーカスが無い＝打鍵が裏へ流れる"
@@ -5374,7 +5655,11 @@ mod tests {
         cx.simulate_input("fix login");
         cx.run_until_parked();
         workspace.update_in(cx, |workspace, _window, cx| {
-            assert_eq!(workspace.new_task_input_text(cx).as_deref(), Some("fix login"), "打鍵が ＋ Task の入力欄に入らない");
+            assert_eq!(
+                workspace.new_task_input_text(cx).as_deref(),
+                Some("fix login"),
+                "打鍵が ＋ Task の入力欄に入らない"
+            );
         });
 
         // 入力欄の外（ダイアログの余白）を押しても入力欄のまま。背面の occlude が無いと、
@@ -5389,14 +5674,20 @@ mod tests {
         );
         cx.run_until_parked();
         workspace.update_in(cx, |workspace, window, cx| {
-            assert!(workspace.new_task_input_focused(window, cx), "ダイアログの余白クリックで入力欄からフォーカスが外れた");
+            assert!(
+                workspace.new_task_input_focused(window, cx),
+                "ダイアログの余白クリックで入力欄からフォーカスが外れた"
+            );
         });
 
         // Esc で閉じ、押す前に居たサイドバーへフォーカスが戻る（UI-SPEC §7）。
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         workspace.update_in(cx, |workspace, window, _cx| {
-            assert!(workspace.chrome.new_task.is_none(), "Esc で ＋ Task ダイアログが閉じない");
+            assert!(
+                workspace.chrome.new_task.is_none(),
+                "Esc で ＋ Task ダイアログが閉じない"
+            );
             assert!(
                 workspace.chrome.control_focus.is_focused(window),
                 "取り消し後、押す前に居たサイドバーへフォーカスが戻らない"
@@ -5413,7 +5704,9 @@ mod tests {
     /// ブリッジ（統合先のカード）: Fleet の家に入ったら編隊図が見えていて、Captain は設定ファイルを
     /// 手で書かなくても任命できる（FLEET-V2 §3.6 / §5.7）。
     #[gpui::test]
-    fn the_bridge_shows_the_formation_and_lets_you_appoint_a_captain(cx: &mut gpui::TestAppContext) {
+    fn the_bridge_shows_the_formation_and_lets_you_appoint_a_captain(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let root = std::env::temp_dir().join(format!(
             "necoder_fleet_bridge_{}_{}",
             std::process::id(),
@@ -5424,7 +5717,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let settings_path = root.join("settings.json");
-        std::fs::write(&settings_path, r#"{"onboarded":true,"agent_prewarm":false}"#).unwrap();
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false}"#,
+        )
+        .unwrap();
         cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
         let (workspace, cx) =
             cx.add_window_view(|_, cx| Workspace::new(vec![root.clone()], Theme::dark(), None, cx));
@@ -5436,16 +5733,27 @@ mod tests {
             workspace.chrome.fleet_mode = true;
             workspace.chrome.stage_width = 1500.;
             workspace.seed_fleet_cells(cx);
-            assert!(workspace.project_sessions.projects[0].task_space.is_integration());
+            assert!(workspace.project_sessions.projects[0]
+                .task_space
+                .is_integration());
             let space = workspace.project_sessions.projects[0].task_space.id.clone();
 
             // 何も選んでいない統合先は編隊図を開いている。閉じたら閉じたまま。
-            assert!(matches!(workspace.stage_side(&space), Some(FleetPane::Formation { .. })));
+            assert!(matches!(
+                workspace.stage_side(&space),
+                Some(FleetPane::Formation { .. })
+            ));
             workspace.set_stage_side(0, None, cx);
-            assert!(workspace.stage_side(&space).is_none(), "× で閉じたら勝手に開き直さない");
+            assert!(
+                workspace.stage_side(&space).is_none(),
+                "× で閉じたら勝手に開き直さない"
+            );
             // ⌘⇧G（系譜ヘッダの ⚑ 編隊図）で開く / もう一度で閉じる。
             workspace.toggle_formation(window, cx);
-            assert!(matches!(workspace.stage_side(&space), Some(FleetPane::Formation { .. })));
+            assert!(matches!(
+                workspace.stage_side(&space),
+                Some(FleetPane::Formation { .. })
+            ));
             workspace.toggle_formation(window, cx);
             assert!(workspace.stage_side(&space).is_none());
 
@@ -5471,7 +5779,11 @@ mod tests {
                 .iter()
                 .position(|status| captain::is_captain_thread_name(&status.name))
                 .expect("Captain スレッドができる");
-            assert_eq!(panel.read(cx).active_thread(), captain_thread, "⌘0 は Captain の会話へ寄せる");
+            assert_eq!(
+                panel.read(cx).active_thread(),
+                captain_thread,
+                "⌘0 は Captain の会話へ寄せる"
+            );
             assert!(workspace.conversation_panel(0) == panel);
 
             // 解任 = キーを外す（設定の「なし」と同じ経路）。
@@ -5480,7 +5792,10 @@ mod tests {
             assert!(settings::get(cx).captain_agent.is_none());
         });
         let written = std::fs::read_to_string(&settings_path).unwrap();
-        assert!(!written.contains("captain_agent"), "解任で null を残さない: {written}");
+        assert!(
+            !written.contains("captain_agent"),
+            "解任で null を残さない: {written}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5528,7 +5843,8 @@ mod tests {
             Workspace::new(vec![project.clone()], Theme::dark(), Some(persistence), cx)
         });
         let settle = |cx: &mut gpui::VisualTestContext| {
-            cx.executor().advance_clock(std::time::Duration::from_secs(3));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(3));
             cx.run_until_parked();
         };
         settle(cx);
@@ -5537,7 +5853,9 @@ mod tests {
                 session._watch = None;
                 session._watch_pump = None;
             }
-            workspace.project_sessions.projects[0].repository_key().to_string()
+            workspace.project_sessions.projects[0]
+                .repository_key()
+                .to_string()
         });
         storage
             .upsert_task_space(&storage::TaskSpaceRecord {
@@ -5558,7 +5876,9 @@ mod tests {
             })
             .unwrap();
         // 初めての任命: 位置はその時点の末尾から（過去の全履歴は渡さない）。
-        workspace.update(cx, |workspace, cx| workspace.request_captain_wake(&repository, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.request_captain_wake(&repository, cx)
+        });
         settle(cx);
         let start = storage.load_captain_cursor(&repository).unwrap();
         assert!(start.is_some(), "初回に位置を作る");
@@ -5567,13 +5887,20 @@ mod tests {
         let working = storage
             .append_task_event("space-rope", "phase_changed", r#"{"phase":"working"}"#)
             .unwrap();
-        workspace.update(cx, |workspace, cx| workspace.request_captain_wake(&repository, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.request_captain_wake(&repository, cx)
+        });
         settle(cx);
-        assert_eq!(storage.load_captain_cursor(&repository).unwrap(), Some(working));
+        assert_eq!(
+            storage.load_captain_cursor(&repository).unwrap(),
+            Some(working)
+        );
         let panel = workspace.update(cx, |workspace, _| {
             workspace.project_sessions.sessions[0].fleet_agents[0].clone()
         });
-        assert!(panel.read_with(cx, |panel, _| panel.seat_thread(captain::CAPTAIN_SEAT).is_none()));
+        assert!(panel.read_with(cx, |panel, _| panel
+            .seat_thread(captain::CAPTAIN_SEAT)
+            .is_none()));
 
         // 采配に要る出来事は 1 通で届く。人間が別のスレッドを見ていても表示を奪わない。
         let other = panel.update(cx, |panel, cx| panel.new_thread_index(cx));
@@ -5584,10 +5911,14 @@ mod tests {
                 r#"{"phase":"review_ready","digest":"ropey に置き換えた"}"#,
             )
             .unwrap();
-        workspace.update(cx, |workspace, cx| workspace.request_captain_wake(&repository, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.request_captain_wake(&repository, cx)
+        });
         settle(cx);
         panel.read_with(cx, |panel, _| {
-            let seat = panel.seat_thread(captain::CAPTAIN_SEAT).expect("Captain が席に座る");
+            let seat = panel
+                .seat_thread(captain::CAPTAIN_SEAT)
+                .expect("Captain が席に座る");
             // 知らせは人の発話（▸）ではなく necoder の知らせ（◇ の行・§3.6）として積まれ、「頼んだこと」に
             // ならない（このテストではターンが失敗で終わるので、失敗の行が後ろに付く）。
             let lines = panel.transcript_lines(seat, usize::MAX);
@@ -5602,26 +5933,44 @@ mod tests {
                 .map(|(_, text)| text.clone())
                 .expect("知らせが transcript に積まれる");
             assert!(
-                delivered.contains(&format!("#{review} space-rope rope 設計: → review_ready — ropey に置き換えた")),
+                delivered.contains(&format!(
+                    "#{review} space-rope rope 設計: → review_ready — ropey に置き換えた"
+                )),
                 "{delivered}"
             );
-            assert!(!delivered.contains("working"), "途中経過は載せない: {delivered}");
+            assert!(
+                !delivered.contains("working"),
+                "途中経過は載せない: {delivered}"
+            );
             assert!(
                 panel.statuses()[seat].last_prompt.is_none(),
                 "知らせは頼んだことではない"
             );
-            assert_eq!(panel.active_thread(), other, "知らせは表示中のタブを奪わない");
+            assert_eq!(
+                panel.active_thread(),
+                other,
+                "知らせは表示中のタブを奪わない"
+            );
         });
         // このテストの設定ではエージェントを起こせない＝ターンは失敗で終わる → 位置は進めない（次の wake で再送）。
-        assert_eq!(storage.load_captain_cursor(&repository).unwrap(), Some(working));
+        assert_eq!(
+            storage.load_captain_cursor(&repository).unwrap(),
+            Some(working)
+        );
 
         // 成功したターンの終わりで、渡した所まで「読んだ」と書く。
         workspace.update(cx, |workspace, cx| {
-            workspace.chrome.captain_inflight.insert(repository.clone(), review);
+            workspace
+                .chrome
+                .captain_inflight
+                .insert(repository.clone(), review);
             workspace.finish_captain_turn(0, true, cx);
         });
         settle(cx);
-        assert_eq!(storage.load_captain_cursor(&repository).unwrap(), Some(review));
+        assert_eq!(
+            storage.load_captain_cursor(&repository).unwrap(),
+            Some(review)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -5636,7 +5985,12 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let git = |args: &[&str]| {
             let status = child_process::command("git")
-                .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid"])
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
                 .args(args)
                 .current_dir(&project)
                 .status()
@@ -5644,7 +5998,11 @@ mod tests {
             assert!(status.success(), "git {args:?}");
         };
         git(&["init", "-q"]);
-        std::fs::write(project.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        std::fs::write(
+            project.join("calc.py"),
+            "def add(a, b):\n    return a + b\n",
+        )
+        .unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-qm", "initial"]);
         cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
@@ -5662,7 +6020,9 @@ mod tests {
                 session._watch = None;
                 session._watch_pump = None;
             }
-            workspace.project_sessions.projects[0].repository_key().to_string()
+            workspace.project_sessions.projects[0]
+                .repository_key()
+                .to_string()
         });
         let tasks = vec![
             ProposedTask {
@@ -5698,23 +6058,40 @@ mod tests {
                 captain_proposals::CaptainProposal::from_record(record).unwrap(),
                 cx,
             );
-            assert_eq!(workspace.attention_badge_count(cx), 1, "Editor 画面のバッジにも数える");
+            assert_eq!(
+                workspace.attention_badge_count(cx),
+                1,
+                "Editor 画面のバッジにも数える"
+            );
             assert!(workspace
                 .control_attention_queue(cx)
                 .iter()
-                .any(|item| matches!(&item.kind, control_view::AttentionKind::Proposal { rows: 2, .. })));
+                .any(|item| matches!(
+                    &item.kind,
+                    control_view::AttentionKind::Proposal { rows: 2, .. }
+                )));
             workspace.toggle_proposal_row(&proposal_id, 1, cx);
             workspace.approve_captain_proposal(&proposal_id, cx);
-            assert!(workspace.chrome.captain_proposals.is_empty(), "二度押しできない");
+            assert!(
+                workspace.chrome.captain_proposals.is_empty(),
+                "二度押しできない"
+            );
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(std::time::Duration::from_secs(3));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
         cx.run_until_parked();
         assert!(storage.load_pending_captain_proposals().unwrap().is_empty());
         workspace.update(cx, |workspace, _| {
             // ＋ Task と同じ作成中の行を通って作り終えた（O20）。舞台は奪わない（fan-out ではない）。
-            assert!(workspace.chrome.task_creations.is_empty(), "作成中の行は作り終えたら消える");
-            assert!(workspace.chrome.stage_pinned.is_empty(), "分解案の承認は舞台に並べない");
+            assert!(
+                workspace.chrome.task_creations.is_empty(),
+                "作成中の行は作り終えたら消える"
+            );
+            assert!(
+                workspace.chrome.stage_pinned.is_empty(),
+                "分解案の承認は舞台に並べない"
+            );
         });
         let created = workspace.update(cx, |workspace, _| {
             workspace

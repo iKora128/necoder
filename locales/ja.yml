@@ -80,6 +80,8 @@ agent:
   connection_key_unreadable: "接続「%{connection}」のキーをキーチェーンから読み込めませんでした: %{reason}"
   connection_provider_rejected: "接続「%{connection}」をエージェントが受け付けなかったので起動しません: %{reason}"
   connection_task_env_skipped: "接続を渡すセッションのため、.necoder/task.env の %{names} は読み込みませんでした"
+  connectors_reconnecting: "Gmail などのコネクタに繋がっていなかったため、Claude を起動し直して同じ内容を送り直しています"
+  connectors_unavailable: "Gmail などのコネクタに繋がりませんでした。この返事はコネクタなしです。少し待ってから送り直してください"
   pill_connection: "接続: %{connection}（エージェントはこの契約の API で動作します・設定 › 接続 で変更）"
   err_agent_lookup: "エージェントを検索できません（接続を確認して再開してください）: %{message}"
   err_launch_not_in_registry: "%{id} の起動情報が見つかりません。設定 → AI エージェント → エージェントを追加 で一覧を更新してください"
@@ -122,6 +124,11 @@ agent:
   auth_reconnect_resend: 再接続して再送
   auth_reconnect: 再接続
   auth_dismiss: 閉じる
+  auth_login_title: ● ログインが必要
+  auth_login_choose: "%{agent} を使うにはログインが必要です。ログインの方法を選んでください"
+  auth_login_running: "%{method} でログインしています。ブラウザで続けてください"
+  auth_login_open_browser: ブラウザで開く
+  auth_login_cancel: やめる
   permission_files: "%{title}（%{n} ファイル）"
   done: 完了 %{elapsed}
   done_touched: 完了 %{elapsed}・触ったファイル %{n}
@@ -149,9 +156,6 @@ agent:
   state_done: 完了
   state_done_interrupted: 中断
   state_idle: 待機
-  rollup_working: "%{n} 実行中"
-  rollup_blocked: "%{n} 承認待ち"
-  rollup_done: "%{n} 完了"
   empty: スレッドはありません（＋ / %{key} で開始）
   checkpoint_row: checkpoint — %{label}（クリックでこの時点へ戻す）
   context_filter: ファイル名で絞り込み…
@@ -384,9 +388,20 @@ cmd:
   show_inbox: "通知: 履歴を開く"
   show_resources: "リソース: メモリとプロセス"
   show_cleanup: "Task: 片付け…"
+attention:
+  waiting: あなた待ち
+  unread: "未確認 %{n}"
+  working: "生成中 %{n}"
+  next_tip: 次の確認待ちへ
 herd:
-  empty: 実行中のエージェントはいません
-  files_of: "ファイル · %{name} の worktree"
+  title: スレッド
+  filter_all: "すべて %{n}"
+  filter_to_check: "確認待ち %{n}"
+  group_total: "全 %{n}"
+  waiting_tip: "あなた待ち %{n}"
+  unread_tip: "未確認 %{n}"
+  none_to_check: 確認するものはありません
+  empty: スレッドはまだありません
   mute: このエージェントをミュート（トースト/完了音を止める）
   unmute: ミュート解除
 control:
@@ -728,7 +743,8 @@ rail:
   fleet: "Fleet"
   git: ソース管理  %{key}
   todos: Todo ボード
-  threads: AI スレッド一覧（全プロジェクト）
+  threads: スレッド（全ワークスペース）
+  threads_from_chat: "スレッド（Editor に戻って一覧を出す）"
   fleet_sidebar: Fleet サイドバー（Task 一覧）
   agent: AI エージェントの表示切替
   terminal: ターミナル  %{key}
@@ -737,7 +753,6 @@ rail:
 titlebar:
   editor: Editor
   mode_tip: Editor / Fleet / Chat を切り替える
-  attention_tip: "要対応 %{n} 件"
   fleet: Fleet
   chat: Chat
 settings:
@@ -754,8 +769,43 @@ settings:
   chat_idle_stop_sub: 指定した時間使わなければ停止します。0 = 自動停止しない
   chat_instructions: すべてのチャットへの指示
   chat_instructions_none: 未設定。settings.json の chat.instructions で編集できます
-  mcp_claude_connectors: claude.ai のコネクタを Claude のスレッドへ読み込む
-  mcp_claude_connectors_sub: Figma や Google Calendar など、アカウントに接続したサービスを利用します。オフにすると初回応答が速くなります。Chat モードには適用されません
+  connectors_heading: コネクタ
+  connectors_sub: AI に持たせるサービスと道具を、ここにまとめます。変更は新しいスレッドから適用されます。
+  connectors_chat: Chat でコネクタを使う
+  connectors_chat_sub: Gmail などのサービスと、有効にした MCP サーバを Chat の会話から使えます
+  connectors_editor: エディタのスレッドでコネクタを使う
+  connectors_editor_sub: オフにすると初回応答が速くなります
+  connectors_services: サービス
+  connectors_checking: 確かめています…
+  connectors_recheck: 確かめ直す
+  connectors_failed: コネクタを確かめられませんでした。Claude Code を入れてログインしているか確認してください。
+  connectors_empty: 接続済みのコネクタはありません。claude.ai で追加できます。
+  connectors_connected: "Claude で接続 · 道具 %{count}"
+  connectors_needs_login: ログインが必要です
+  connectors_pending: 接続しています…
+  connectors_unavailable: 接続できませんでした
+  connectors_login: claude.ai で接続
+  connectors_manage: claude.ai で管理
+  connectors_detail_sub: "%{host} · 道具 %{count}"
+  connectors_available_ai: 使える AI
+  connectors_codex_tools: "Codex で接続 · 道具 %{count}"
+  connectors_codex_manage: "ChatGPT で管理"
+  connectors_codex_connected: "ChatGPT アカウントに接続済み"
+  connectors_claude_connected: Claude アカウントで接続済み
+  connectors_permissions: 道具の権限
+  connectors_permissions_sub: Chat と Claude のスレッドに効きます
+  connectors_access_read: 読み取り
+  connectors_access_read_sub: 検索・読む・一覧
+  connectors_access_write: 作成と変更
+  connectors_access_write_sub: 作る・書き換える・整理する
+  connectors_access_delete: 削除
+  connectors_access_delete_sub: 消す・取り消しにくい変更
+  connectors_access_send: 外部への送信
+  connectors_access_send_sub: 相手に届く操作（メールの送信・返信・転送など）
+  connectors_level_allow: 常に許可
+  connectors_level_ask: 確認
+  connectors_level_block: ブロック
+  connectors_note: 既定はすべて「確認」です。確認カードの「常に許可」を押すと、ここの設定が変わります。
   title: 設定
   agents_heading: AI エージェント
   agents_sub: "使える AI と、準備すると使える AI が分かれて並びます。準備はボタンを順に押すだけです。"
@@ -1043,6 +1093,8 @@ settings:
   pref_update_check_sub: オフにすると、AI エージェントの一覧も自動では更新しません
   pref_reduce_motion: 動きを減らす
   pref_font_size: フォントサイズ
+  pref_agent_user_font_size: "送信メッセージの文字サイズ（px）"
+  pref_agent_font_size: "AIの返答の文字サイズ（px）"
   pref_tab_size: タブ幅
   pref_terminal_font_size: "ターミナルのフォントサイズ"
   pref_terminal_scrollback: ターミナルの履歴行数
@@ -1463,6 +1515,7 @@ terminal:
   command_start: "▶ necoder: 次のコマンドを実行します: %{command}"
   command_success: "【完了】necoder の設定画面に戻ると、次の手順に進めます（このタブは閉じてかまいません）"
   command_failure: "【失敗】うまくいきませんでした。上のメッセージを確認して、もう一度ボタンを押してください"
+  remote_open_failed: "接続先で端末を開けませんでした: %{error}"
   quick_tip: "よく使うコマンド（settings.json の quick_commands）"
   tab_title: ターミナル %{n}
   rename_title: 端末の名前
@@ -1772,7 +1825,7 @@ ssh:
   test_ok: "%{host} に接続できました（%{ms} ms）"
   connect_failed: "%{host} に接続できません"
   failure_details: SSH の接続ログ
-  hint_host_key_unknown: "ホストのフィンガープリントを確認できませんでした。初めて接続するホストなら、表示される確認でフィンガープリントを確かめて yes と入力してください（ターミナルで一度 ssh %{host} を実行しても同じです）"
+  hint_host_key_unknown: "初めて接続するホストの確認で「接続する」が選ばれませんでした。もう一度開いて、表示されるフィンガープリントを確かめてから「接続する」を押してください（ターミナルで一度 ssh %{host} を実行して yes と答えても同じです）"
   hint_host_key_changed: "%{host} のホスト鍵が以前と異なります（再生成されたか、なりすましの可能性があります）。再生成したと分かっている場合のみ、ターミナルで ssh-keygen -R %{host} を実行してから開き直してください"
   hint_authentication: "鍵またはパスワードで認証できませんでした。鍵を ssh-agent に登録する（macOS では ssh-add --apple-use-keychain ~/.ssh/id_ed25519 でパスフレーズを Keychain に保存）か、~/.ssh/config の IdentityFile とサーバの authorized_keys を確認してください"
   hint_too_many_keys: "試した鍵が多すぎて拒否されました。~/.ssh/config の Host %{host} に IdentityFile と IdentitiesOnly yes を書き、使う鍵を 1 つに絞ってください"
@@ -1781,10 +1834,26 @@ ssh:
   hint_timed_out: "応答がありません。ネットワーク・VPN・ファイアウォールと、ホスト名・ポートを確認してください"
   hint_bad_permissions: "~/.ssh の権限が緩すぎるため OpenSSH が読み込みません。chmod 700 ~/.ssh と chmod 600 ~/.ssh/config（鍵も 600）で権限を直してください"
   hint_negotiation: "サーバと暗号方式が一致しません（古い sshd）。~/.ssh/config の Host %{host} に、サーバが提示した方式（KexAlgorithms / HostKeyAlgorithms）を追加してください"
+  hint_deploy_version: "接続先のサーバのバージョンがこの necoder と一致しません（サーバ: %{actual}・必要: %{expected}）。~/.local/share/necoder/remote/artifacts に古いサーバがあれば削除し、無ければ necoder を再インストールしてから開き直してください"
+  hint_deploy_checksum: "送ったサーバのファイルが接続先で壊れていました（SHA-256 が一致しません）。開き直してください。続く場合は %{host} の空き容量とネットワークを確認してください"
+  hint_deploy_decompress: "送ったサーバのファイルを接続先で展開できませんでした。開き直してください。続く場合は %{host} の空き容量を確認してください"
+  hint_deploy_install: "%{host} にサーバを置けませんでした。~/.local/share/necoder の空き容量と書き込み権限を確認してください"
 askpass:
+  host_key_title: 初めて接続するホストです
+  host_key_host: 接続先
+  host_key_fingerprint: フィンガープリント
+  host_key_body: "相手が本物かを確かめる最初の 1 回です。フィンガープリントを、サーバの管理者や管理画面が示す値と見比べてから接続してください。接続すると known_hosts に記録され、次からは訊かれません。"
+  host_key_accept: 接続する
+  host_key_reject: やめる
+  host_key_hint: "Enter で接続・Escape でやめる"
+  confirm_title: SSH の確認
+  confirm_yes: はい
+  confirm_no: いいえ
+  confirm_hint: "Enter で「はい」・Escape で「いいえ」"
   hint: Enter で送信・Escape で取り消し（入力内容は保存されません）
   hint_click: 入力欄をクリックしてから入力してください
   passphrase_tip: "毎回入力を求められないようにするには、ターミナルで %{command} を一度実行してください（鍵を ssh-agent に登録します）"
+  passphrase_tip_windows: "毎回入力を求められないようにするには、管理者の PowerShell で Get-Service ssh-agent | Set-Service -StartupType Automatic -PassThru | Start-Service を一度実行してから、%{command} を実行してください（Windows の ssh-agent は既定で止まっています）"
   retry: "入力が拒否されました（%{attempt} 回目）"
   cancelled: 入力が取り消されました
   err_busy: 別の SSH 入力を待っています
@@ -1930,8 +1999,9 @@ chat:
   preview: プレビュー
   preview_tip: プレビュー表示で開く
   allow_in_this_chat: このチャットでは以後許可
+  connector_always_allow: 常に許可
+  denied_connector: "%{tool} はブロックされています。設定の「コネクタ」で変えられます"
   denied_write: "渡されていない場所への書き込みを拒否しました: %{path}"
-  denied_execute: コマンドの実行を拒否しました（Chat はシェルを使いません）
   err_folder: "チャットのフォルダを用意できません: %{message}"
   err_no_documents: 書類フォルダの場所が分かりません（設定 chat.directory で指定できます）
   no_project: プロジェクトなし
@@ -1939,6 +2009,9 @@ chat:
   search_placeholder: チャットを検索
   no_results: 一致するチャットはありません
   agents_running: "起動中 %{n} / %{total}"
+  editor_threads: エディタのスレッド
+  peek_open_in_editor: Editor で開く
+  peek_close: 閉じる
   group_pinned: ピン留め
   group_today: 今日
   group_yesterday: 昨日
@@ -2027,7 +2100,7 @@ ports:
   open: 開く
   stop: "停止"
   stop_failed: "停止できませんでした（pid %{pid}）— 既に終了しているか、necoder 内のプロセスではありません"
-  unsupported: "この OS ではまだ利用できません（macOS / Linux）"
+  unsupported: "手元のポートの一覧はこの OS ではまだ使えません（macOS / Linux）。SSH の接続先のポートは使えます"
   remote_heading: "接続先 · %{host}"
   remote_empty: "接続先で待ち受けているポートはありません"
   remote_other_user: ほかのユーザーのプロセス

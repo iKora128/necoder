@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["zed"]
 
 [workspace.package]
-version = "0.1.31"
+version = "0.1.41"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 
@@ -105,6 +105,11 @@ base64 = "0.22"
 # `acp_client::deploy`）。RustCrypto の実装（MIT OR Apache-2.0）で、依存ツリーに lock 済みの版を共有する。
 # 外から落とした実行ファイルを走らせる前の検証なので、手書きの実装ではなくこれを使う。
 sha2 = "0.10"
+# Remote SSH の session id と askpass の token に OS の乱数を使う（手元で `/dev/urandom` を直接読まない＝
+# Windows でも同じコードが通る・docs/REMOTE-CHANNEL.md）。依存ツリーに lock 済みの版を共有する。
+getrandom = "0.3"
+# Remote SSH の配備で remote-server を gzip して送る（同 §3）。依存ツリーに lock 済みの版を共有する。
+flate2 = "1"
 # M8 統合ターミナル。crates.io の公開 API を使用する。
 alacritty_terminal = "0.26"
 # 端末の PTY を包むのに要る（alacritty_terminal の EventedReadWrite が polling の型を取る）。
@@ -114,7 +119,9 @@ libc = "0.2"
 # M10 ファイル監視（macOS は FSEvents バックエンド）。remote watch は M13 で Host 経由に
 notify = "8"
 # ローカル永続化 DB（hot exit / スレッド / 台帳。DECISIONS 決定ログ 2026-07-16・pure-Rust SQLite）
-turso = "0.7"
+# 既定の `fts`（全文検索・tantivy）は使っていない（検索は LIKE・storage.rs の該当箇所）。tantivy が引く
+# zstd 0.13 系に RUSTSEC-2026-0391 / 0398 / 0403 が出たので外す（2026-11-01）。既定の mimalloc は残す。
+turso = { version = "0.7", default-features = false, features = ["mimalloc"] }
 # macOS のアプリ本体への薄い糸（GPUI に API が無いところだけ・MIT）。Dock / AppleScript の「終了」を
 # ⌘Q と同じ確認へ回すフック（O4）。GPUI / wry が既に引いている版を共有してビルドを重複させない。
 objc2 = "0.6"

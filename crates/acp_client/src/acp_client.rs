@@ -8,6 +8,7 @@
 
 pub mod codex_limits;
 pub mod connections;
+pub mod connector;
 pub mod custom;
 pub mod deploy;
 pub mod history;
@@ -37,6 +38,15 @@ pub use custom::{
     Agent, AgentCatalog, CustomAgent, CustomAgentSpec, CustomLaunch, DeployOutcome, LaunchError,
     LaunchPlan,
 };
+
+/// エージェントが `initialize` の `authMethods` で広告したログイン方式の 1 つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthChoice {
+    /// [`SessionCommand::Authenticate`] で返す id。
+    pub id: String,
+    /// エージェントが付けた表示名（翻訳しない）。
+    pub name: String,
+}
 
 /// 権限リクエストの選択肢の種類（UI のスタイル分け用。ACP `PermissionOptionKind` を簡約）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +381,14 @@ pub enum AgentEvent {
     /// レート制限の知らせ（O11）。Claude は `usage_update._meta["_claude/rateLimit"]` で送ってくる。
     /// アカウント単位の値。1 回の知らせに全部の窓が載るとは限らないので、受け手は窓ごとに差し替える。
     RateLimits(usage::RateLimits),
+    /// claude.ai のコネクタの接続状態（ターンの始めの `system/init`・
+    /// [`preset::SessionPreset::watch_connectors`] を立てたセッションだけ）。
+    Connectors(ConnectorReport),
+    /// コネクタが 1 つも使えなかったので、このターンを畳んで Claude を起こし直し、同じ指示を
+    /// 送り直している（UI はターンを続けたまま、一言だけ出す）。
+    ConnectorsReconnecting,
+    /// 起こし直してもコネクタに繋がらなかった。このターンはコネクタ無しで進む。
+    ConnectorsUnavailable,
     /// ターンに使ったトークン（`PromptResponse._meta.quota`・O11）。`TurnEnded` の直前に流す。
     TurnUsage(usage::TurnTokens),
     /// エージェントが広告する権限モード一覧 + 現在モード（セッション開始時）。`(mode_id, 表示名)`。
@@ -441,6 +459,18 @@ pub enum AgentEvent {
     TurnEnded { reason: TurnEnd },
     /// エラー（接続断・プロトコル異常・起動失敗など）。
     Failed(String),
+    /// エージェントが `auth_required`（`-32000`）を返し、ACP でログインできる方式を広告している
+    /// （[`SessionPreferences::login_prompt`] の時だけ流す）。UI は方式を選ばせて
+    /// [`SessionCommand::Authenticate`] を送る。`detail` = 前のログインが通らなかった理由。
+    /// ログイン待ちの間に届いた prompt は捨て、捨てたことをこのイベントで UI に返す（生成中のまま残さない）。
+    AuthRequired {
+        choices: Vec<AuthChoice>,
+        detail: Option<String>,
+    },
+    /// ログイン中にエージェントが標準エラーへ出したログインの URL（画面にだけ出す・保存しない）。
+    AuthLoginUrl(String),
+    /// ログインが通った。セッションは開いている（開いたまま続けられる）。UI は最後の発話を送り直す。
+    AuthLoginCompleted,
     /// 失敗ではないが黙って進めたくない知らせ（MCP サーバを渡せなかった等）。transcript に 1 行
     /// 出すだけで、ターン状態（running / auth_required）には触らない。
     Notice(String),
@@ -642,13 +672,9 @@ async fn startup_exit(
     if !closed {
         eprintln!("起動してすぐ終わったエージェントの stderr を読み切れなかった（残りは捨てる）");
     }
-    #[cfg(unix)]
-    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-    #[cfg(not(unix))]
-    let signal = None;
     Some(AgentExited {
         code: status.code(),
-        signal,
+        signal: status.signal(),
         stderr: mask_secrets(tail.lines(), env),
     })
 }
@@ -693,6 +719,8 @@ pub struct PromptImage {
 pub enum SessionCommand {
     /// prompt を送る。
     Prompt(String),
+    /// [`AgentEvent::AuthRequired`] の方式（id）でログインする（ACP の `authenticate`）。
+    Authenticate(String),
     /// 画像つきの prompt（貼り付けたスクリーンショット・ドロップした画像）。エージェントが
     /// `promptCapabilities.image` を広告していなければ画像は落として、その旨を 1 行知らせる。
     PromptWithImages {
@@ -841,9 +869,170 @@ impl Steering {
     }
 }
 
+/// claude.ai のコネクタ（`claude.ai Gmail` など）の接続状態。名前は Claude Code での名前のまま。
+///
+/// Claude Code は起動直後にコネクタの一覧を取りに行き、取り損ねる（通信の失敗）とそのプロセスの間は
+/// 取り直さない。一覧に 1 つも無い・全部が失敗、は「このプロセスでは使えない」を意味する。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectorReport {
+    pub connected: Vec<String>,
+    /// まだ繋いでいる途中（`ToolSearch` は繋がるのを待つので、使えないわけではない）。
+    pub pending: Vec<String>,
+    /// 繋がらなかった（`failed`）。
+    pub failed: Vec<String>,
+    /// ログインし直しが要る（`needs-auth`）。起こし直しても直らない。
+    pub needs_auth: Vec<String>,
+}
+
+impl ConnectorReport {
+    /// このプロセスでは 1 つも使えない（一覧に無い・全部失敗）。繋いでいる途中・要ログインは含めない。
+    pub fn none_usable(&self) -> bool {
+        self.connected.is_empty() && self.pending.is_empty() && self.needs_auth.is_empty()
+    }
+
+    /// 一覧に 1 つでも載っている（このアカウントにはコネクタがある）。
+    fn any_listed(&self) -> bool {
+        !(self.connected.is_empty()
+            && self.pending.is_empty()
+            && self.failed.is_empty()
+            && self.needs_auth.is_empty())
+    }
+}
+
+/// コネクタが使えなかった時に起こし直す回数（1 つの指示につき）。
+const CONNECTOR_RESTARTS: usize = 2;
+
+/// 起こしてから最初の指示を送るまでに置く間（コネクタを見張るセッションだけ）。
+///
+/// Claude Code はコネクタの一覧を起動の後で取りに行くので、起こしてすぐ送ると、その指示の間は
+/// 1 つも見えない（実測 2026-11-09: 0.7 秒で 0 件、1.5 秒で一部、3 秒で揃う）。起こし直しの
+/// 2 回目は長めに待つ — 放置明けの最初の通信が数秒 ECONNREFUSED で弾かれる環境があり
+/// （本人の Mac で約 8 秒）、その間に取りに行くとまた取り損ねる。
+fn connector_grace(restarts: usize) -> std::time::Duration {
+    #[cfg(test)]
+    if CONNECTORS_EXPECTED_FOR_TEST.get().is_some() {
+        return std::time::Duration::ZERO;
+    }
+    std::time::Duration::from_secs(if restarts >= 2 { 8 } else { 3 })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト用: 印のファイルの代わり（本人のデータフォルダに触れない）。立てている間は待ちも 0。
+    static CONNECTORS_EXPECTED_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 「このアカウントにはコネクタがある」の印。一覧が空の時に、取り損ねたのか本当に無いのかを
+/// 見分ける（無い人のセッションを毎回起こし直さない）。起こし直しても空なら消す。
+fn connectors_seen_marker() -> Option<std::path::PathBuf> {
+    paths::data_dir().map(|dir| dir.join("claude-connectors-seen"))
+}
+
+fn connectors_expected() -> bool {
+    #[cfg(test)]
+    if let Some(expected) = CONNECTORS_EXPECTED_FOR_TEST.get() {
+        return expected;
+    }
+    connectors_seen_marker().is_some_and(|marker| marker.exists())
+}
+
+fn remember_connectors(seen: bool) {
+    #[cfg(test)]
+    if CONNECTORS_EXPECTED_FOR_TEST.get().is_some() {
+        CONNECTORS_EXPECTED_FOR_TEST.set(Some(seen));
+        return;
+    }
+    let Some(marker) = connectors_seen_marker() else {
+        return;
+    };
+    let result = if seen {
+        if marker.exists() {
+            return;
+        }
+        marker
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&marker, b""))
+    } else {
+        match std::fs::remove_file(&marker) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    };
+    if let Err(error) = result {
+        eprintln!(
+            "コネクタの印を更新できない（{}）: {error}",
+            marker.display()
+        );
+    }
+}
+
+/// ターンの始めの一覧を見て、起こし直すか決める。
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectorVerdict {
+    Fine,
+    Restart,
+    GiveUp,
+}
+
+fn judge_connectors(report: &ConnectorReport, expected: bool, restarts: usize) -> ConnectorVerdict {
+    if !report.none_usable() || !expected {
+        ConnectorVerdict::Fine
+    } else if restarts < CONNECTOR_RESTARTS {
+        ConnectorVerdict::Restart
+    } else {
+        ConnectorVerdict::GiveUp
+    }
+}
+
+/// claude-agent-acp が SDK のメッセージをそのまま中継する通知（`emitRawSDKMessages`）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, acp::JsonRpcNotification)]
+#[notification(method = "_claude/sdkMessage")]
+struct ClaudeSdkMessage {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    message: serde_json::Value,
+}
+
+/// SDK の `system/init` から claude.ai のコネクタの状態を取り出す。init でなければ `None`。
+fn connector_report(message: &serde_json::Value) -> Option<ConnectorReport> {
+    let field = |key: &str| message.get(key).and_then(serde_json::Value::as_str);
+    if field("type") != Some("system") || field("subtype") != Some("init") {
+        return None;
+    }
+    let mut report = ConnectorReport::default();
+    let servers = message
+        .get("mcp_servers")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten();
+    for server in servers {
+        let Some(name) = server.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !name.starts_with("claude.ai ") {
+            continue;
+        }
+        let bucket = match server.get("status").and_then(serde_json::Value::as_str) {
+            Some("connected") => &mut report.connected,
+            Some("pending") => &mut report.pending,
+            Some("needs-auth") => &mut report.needs_auth,
+            // 本人がオフにしたコネクタは数えない。
+            Some("disabled") => continue,
+            _ => &mut report.failed,
+        };
+        bucket.push(name.to_string());
+    }
+    Some(report)
+}
+
 /// ACP エージェント（claude-agent-acp）の起動設定。
 pub struct AgentCommand {
     managed_npm: Option<(String, String)>,
+    /// necoder の置き場の版から起こす時の「使用中」の印。このコマンドが生きている間（＝起こした
+    /// プロセスが動いている間）、古い版の掃除はその版を消さない（[`install::VersionLease`]）。
+    lease: Option<install::VersionLease>,
     pub path: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
@@ -857,10 +1046,31 @@ impl AgentCommand {
         AGENTS.first()?.command(cwd)
     }
 
+    /// claude-agent-acp を起こすコマンドか（necoder の置き場・npx・設定の上書きのどれでも）。
+    fn is_claude_adapter(&self) -> bool {
+        let mentions = |text: &str| text.contains("claude-agent-acp");
+        self.managed_npm
+            .as_ref()
+            .is_some_and(|(package, binary)| mentions(package) || mentions(binary))
+            || mentions(&self.path.to_string_lossy())
+            || self.args.iter().any(|arg| mentions(arg))
+    }
+
+    /// codex-acp を起こすコマンドか（necoder の置き場・npx・設定の上書きのどれでも）。
+    fn is_codex_adapter(&self) -> bool {
+        let mentions = |text: &str| text.contains("codex-acp");
+        self.managed_npm
+            .as_ref()
+            .is_some_and(|(package, binary)| mentions(package) || mentions(binary))
+            || mentions(&self.path.to_string_lossy())
+            || self.args.iter().any(|arg| mentions(arg))
+    }
+
     /// env 無しで組む（既存経路の短縮形・他の crate の試験が偽エージェントを起こす口）。
     pub fn new(path: PathBuf, args: Vec<String>, cwd: PathBuf) -> Self {
         Self {
             managed_npm: None,
+            lease: None,
             path,
             args,
             cwd,
@@ -968,9 +1178,10 @@ pub const AGENTS: &[AgentKind] = &[
         brand_color: 0x10_a3_7f,
         monogram: ">_",
     },
-    // 旧 Gemini CLI は 2026-06-18 に廃止 → 後継 Antigravity CLI（`agy`）はクローズド Go 書き直しで **ACP 非対応**
-    // （`--acp`/acp サブコマンド無し・実機 + ドキュメント確認済み）。よって会話エージェント一覧から除外。
-    // Antigravity が ACP を出したら再追加する（`agy -p` の title 生成自体は動くが、会話に選べない＝utility も使われない）。
+    // Gemini CLI（個人アカウントは 2026-06-18 に停止）と Antigravity は組み込みに置かない。Antigravity の
+    // ACP の入口は 2 つあり、どちらも足した物として動く: 公開レジストリの `antigravity-acp`（Google 配布の
+    // `agy_acp_server`・「エージェントを追加」から。実機の応答は 2026-11-04 に 1.4.5 で確認）と、
+    // Antigravity CLI の `agy acp`（公式の案内・settings.json の `agent_servers` に書く・実機は未確認）。
     AgentKind {
         id: "copilot",
         label: "GitHub Copilot",
@@ -1047,6 +1258,28 @@ pub const AGENTS: &[AgentKind] = &[
     },
 ];
 
+/// necoder の置き場（`external_agents/npm`）から、今の解決が使わない ACP アダプタの版を消す
+/// （**blocking**・起動時に背景で呼ぶ）。使うのはレジストリのキャッシュにある npm の版と、組み込みの
+/// 既定の版。動いているセッションの版は消さない（[`install::VersionLease`]）。レジストリのキャッシュが
+/// 読めない時は何もしない（どの版が今の物か分からないので）。
+pub fn sweep_stale_adapters() {
+    let Some(registry) = registry::load_cached() else {
+        return;
+    };
+    let keep: Vec<String> = registry
+        .agents
+        .iter()
+        // binary も載せている項目の npm の版も残す（組み込みはそれで起きる・`RegistryAgent::npm`）。
+        .filter_map(|entry| entry.npm().map(|npx| npx.package.clone()))
+        .chain(
+            AGENTS
+                .iter()
+                .filter_map(|agent| agent.package.map(str::to_string)),
+        )
+        .collect();
+    install::sweep_stale_versions(&keep);
+}
+
 /// UI のエージェントセレクタに出すラベル一覧（[`AGENTS`] と 1:1 対応・Zed の registry 表示名準拠）。
 pub const AGENT_LABELS: &[&str] = &[
     "Claude Code",
@@ -1085,9 +1318,10 @@ pub fn authenticated_agent_labels() -> Vec<&'static str> {
 
 /// [`AgentEvent::Failed`] のメッセージが **認証切れ**（再ログインで直る失敗）かを判定する。
 ///
-/// ACP は認証エラーに専用コードを持たず、`-32603 Internal error` の message に各 Agent が
-/// 自由文で載せてくる（例: claude-agent-acp「Internal error: Failed to authenticate: OAuth
-/// session expired and could not be refreshed: {"errorKind":"authentication_failed"}」）。
+/// ACP には専用コード（`-32000 auth_required`）があるが、実際には `-32603 Internal error` の message に
+/// 自由文で載せる Agent も多い（例: claude-agent-acp「Internal error: Failed to authenticate: OAuth
+/// session expired and could not be refreshed: {"errorKind":"authentication_failed"}」）。ここへ届くのは
+/// 文字列だけなので、`-32000` の定型文「Authentication required」も語彙に含める。
 /// 語彙は Agent ごとに違うので、Claude / Codex / Copilot / Gemini 系 CLI の実文言に現れる
 /// 定型句を大文字小文字無視で拾う。UI はこれが真なら「エラー: …」の一般表示ではなく
 /// 「再ログインが必要」のカード（案内 + 再接続導線）を出し、古いトークンを抱えた
@@ -1096,6 +1330,7 @@ pub fn is_auth_failure(message: &str) -> bool {
     const MARKERS: &[&str] = &[
         "authentication_failed",
         "authentication failed",
+        "authentication required",
         "failed to authenticate",
         "oauth",
         "not logged in",
@@ -1218,7 +1453,12 @@ impl AgentKind {
     /// タイトルは既定名のまま（壊れない・Claude 決め打ちもしない）。
     pub fn oneshot(&self) -> Option<&'static str> {
         match self.id {
-            "claude" => Some(r#"claude -p "{prompt}" < {excerpt}"#),
+            // 公式の置き場を PATH より先に見る。npm で入れた古い `claude` が PATH の先にあると、
+            // 退役したモデルを呼んで「API Error: 404」を終了コード 0 で出し、それが要約や題に
+            // なっていた（2026-11-09・nvm の下の 1.0.120）。
+            "claude" => Some(
+                r#"cli=claude; for candidate in "$HOME/.local/bin/claude" "$HOME/.claude/local/claude"; do if [ -x "$candidate" ]; then cli="$candidate"; break; fi; done; "$cli" -p "{prompt}" < {excerpt}"#,
+            ),
             "codex" => Some(
                 r#"codex exec --sandbox read-only --color never --output-last-message {out} "{prompt}" < {excerpt} >/dev/null 2>&1 && cat {out}"#,
             ),
@@ -1271,12 +1511,14 @@ impl AgentKind {
         }
 
         // 2) レジストリ。組み込みは npm の版だけをここから取る（binary / uvx の配備は設定で足した
-        //    エージェントだけ・組み込みの既定の起動＝PATH / npx は変えない）。npx 以外は次へ。
+        //    エージェントだけ・組み込みの既定の起動＝PATH / npx は変えない）。npm の配布が無ければ次へ。
+        //    binary も載せている項目でも npm の版を取る — `launch()` は binary を先に選ぶので、それで
+        //    判断すると claude-acp（両方を載せている）が組み込みの既定の版に戻ったままになる。
         if let Some(entry) = self
             .registry_id
             .and_then(|id| registry.and_then(|reg| reg.agent(id)))
         {
-            if let Some(registry::Launch::Npx(npx)) = entry.launch() {
+            if let Some(npx) = entry.npm() {
                 if npx.args.is_empty() {
                     if let Some(mut resolved) = install::cached_command(
                         &npx.package,
@@ -1531,14 +1773,12 @@ impl AgentKind {
             resolved.env = settings_env;
             return Ok(Some(resolved));
         }
-        // レジストリの版で npx 経路を組む（remote 上の npx を使う）。
+        // レジストリの版で npx 経路を組む（remote 上の npx を使う）。binary も載せている項目でも
+        // npm の版を取る（`launch()` はこのマシンの binary を先に選ぶ＝リモートの判断に使えない）。
         let registry_package = self
             .registry_id
             .and_then(|id| registry.and_then(|reg| reg.agent(id)))
-            .and_then(|entry| match entry.launch() {
-                Some(registry::Launch::Npx(npx)) => Some(npx),
-                _ => None,
-            });
+            .and_then(|entry| entry.npm().cloned());
         let Some(mut resolved) = self.command_on_with_package(
             host,
             cwd,
@@ -1638,9 +1878,11 @@ fn bounded_npm_spec(package: &str) -> String {
 }
 
 async fn probe_session(command: &AgentCommand, timeout: Duration) -> bool {
-    let spec = CommandSpec::new(command.path.to_string_lossy(), &command.cwd)
+    let mut spec = CommandSpec::new(command.path.to_string_lossy(), &command.cwd)
         .args(command.args.clone())
         .envs(command.env.clone());
+    // 起動と同じ見方で確かめる（無いファイルを指す指定は使わない）。知らせるのは起動の時だけ。
+    ignore_missing_claude_executable(LocalHost::shared().as_ref(), command, &mut spec);
     let mut process = match LocalHost::shared().spawn_process(&spec) {
         Ok(process) => process,
         Err(_) => return false,
@@ -1947,10 +2189,183 @@ fn find_stored_config(
 
 /// ACP ハンドシェイク（initialize）応答の上限。これを超えたら「エージェントが無言でハング」とみなし、
 /// 無限に待ち続けず**エラーを返す**（＝チャットに「エラー: …」として出て、無言のスピナー継続が断てる）。
-/// ローカル起動の initialize は通常 1〜3 秒。初回だけ npx が shim を取得する分の余裕を見て、host の
-/// `REQUEST_TIMEOUT` と同じ 30 秒。プロセスが即死した場合は stdout の EOF で即エラーになる（この
+/// ローカル起動の initialize は通常 1〜3 秒だが、自己展開するバイナリの初回は長い（Antigravity の
+/// `agy_acp_server` 1.4.5 は arm64 の Mac で 25 秒・2 回目以降は 3〜6 秒・2026-11-04 実測）。遅いマシンの
+/// 初回を落とさないよう 60 秒。プロセスが即死した場合は stdout の EOF で即エラーになる（この
 /// timeout は**プロセスが生きたまま応答しない“真の無言ハング”専用**の最後の砦）。
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// ログイン 1 回の上限（ブラウザで操作する人を待つ。放置された `authenticate` を残さない）。
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// ログイン中に標準エラーの URL を見に行く間隔。
+const LOGIN_URL_POLL: Duration = Duration::from_millis(300);
+
+/// ACP の `auth_required`（`-32000`）か。
+fn is_auth_required(error: &acp::Error) -> bool {
+    error.code == acp::ErrorCode::AuthRequired
+}
+
+/// `initialize` の広告を UI の言葉へ。ACP の `agent` 型（`authenticate` で進める方式）だけを拾う。
+/// `terminal` / `env_var` は `clientCapabilities.auth` で受けると言っていないので来ない前提。
+fn auth_choices(methods: &[v1::AuthMethod]) -> Vec<AuthChoice> {
+    methods
+        .iter()
+        .map(|method| AuthChoice {
+            id: method.id().to_string(),
+            name: method.name().to_string(),
+        })
+        .collect()
+}
+
+/// ログインが通らなかった理由の短い文。Antigravity のように `data.message` に手順を書くエージェントが
+/// あるので、そちらを優先する（`Display` は data を JSON のまま繋げるので画面に向かない）。
+fn auth_failure_text(error: &acp::Error) -> String {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("message"))
+        .and_then(|message| message.as_str())
+        .filter(|message| !message.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| error.to_string())
+}
+
+/// ログインの結果。
+enum LoginOutcome {
+    /// 通った。
+    Completed,
+    /// 通らなかった（理由つき）。UI は方式を選び直せる。
+    Failed(String),
+    /// UI が送信路を捨てた（やめた・スレッドを閉じた）。
+    Abandoned,
+}
+
+/// ログイン待ちの間に届いたコマンドの扱い。設定の変更は後で効かせ、prompt は捨てて UI へ返す。
+fn hold_command_during_login(
+    command: SessionCommand,
+    pending: &mut std::collections::VecDeque<SessionCommand>,
+    choices: &[AuthChoice],
+    event_tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    match command {
+        SessionCommand::Prompt(_) | SessionCommand::PromptWithImages { .. } => {
+            event_tx
+                .unbounded_send(AgentEvent::AuthRequired {
+                    choices: choices.to_vec(),
+                    detail: None,
+                })
+                .ok();
+        }
+        SessionCommand::Steer { id, .. } => {
+            event_tx
+                .unbounded_send(AgentEvent::Steered {
+                    id,
+                    outcome: SteerOutcome::TurnOver,
+                })
+                .ok();
+        }
+        // ターンが無いので畳む物も無い。別のログインの要求は今のログインが終わるまで受けない。
+        SessionCommand::Cancel | SessionCommand::Authenticate(_) => {}
+        other => pending.push_back(other),
+    }
+}
+
+/// `authenticate` を 1 回送って結果を待つ。OAuth はブラウザの人を待つので長く、その間も UI が送信路を
+/// 捨てたら抜ける。URL はエージェントが標準エラーに出す（Antigravity は「Open the following link…」）。
+/// 始める前から標準エラーにあった URL は出さない。標準エラーは URL だけを取り出し、他は画面へ出さない。
+async fn run_login(
+    connection: &acp::ConnectionTo<acp::Agent>,
+    method_id: String,
+    stderr: &host::StderrTail,
+    choices: &[AuthChoice],
+    command_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    pending: &mut std::collections::VecDeque<SessionCommand>,
+    event_tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> std::result::Result<LoginOutcome, acp::Error> {
+    use futures::future::FutureExt as _;
+    let mut shown_url = setup::login_url(&stderr.lines().join("\n"));
+    let response = connection
+        .send_request(v1::AuthenticateRequest::new(method_id))
+        .block_task()
+        .fuse();
+    let deadline = FutureExt::fuse(async_io::Timer::after(LOGIN_TIMEOUT));
+    futures::pin_mut!(response, deadline);
+    loop {
+        let poll = FutureExt::fuse(async_io::Timer::after(LOGIN_URL_POLL));
+        let command = command_rx.next().fuse();
+        futures::pin_mut!(poll, command);
+        futures::select_biased! {
+            result = response => {
+                return match result {
+                    Ok(_) => Ok(LoginOutcome::Completed),
+                    Err(error) if acp::is_incoming_transport_closed(&error) => Err(error),
+                    Err(error) => Ok(LoginOutcome::Failed(auth_failure_text(&error))),
+                };
+            }
+            _ = deadline => {
+                return Ok(LoginOutcome::Failed(format!(
+                    "{} 分以内にログインが終わりませんでした",
+                    LOGIN_TIMEOUT.as_secs() / 60
+                )));
+            }
+            command = command => match command {
+                Some(command) => hold_command_during_login(command, pending, choices, event_tx),
+                None => return Ok(LoginOutcome::Abandoned),
+            },
+            _ = poll => {
+                let url = setup::login_url(&stderr.lines().join("\n"));
+                if url.is_some() && url != shown_url {
+                    shown_url = url.clone();
+                    if let Some(url) = url {
+                        event_tx.unbounded_send(AgentEvent::AuthLoginUrl(url)).ok();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// セッションを開く前に `auth_required` を受けた時: 方式を UI へ見せ、ログインが通るまで待つ。
+/// `true` = 通ったので開き直す。`false` = UI が送信路を捨てた。
+async fn wait_for_login(
+    connection: &acp::ConnectionTo<acp::Agent>,
+    detail: Option<String>,
+    stderr: &host::StderrTail,
+    choices: &[AuthChoice],
+    command_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    pending: &mut std::collections::VecDeque<SessionCommand>,
+    event_tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> std::result::Result<bool, acp::Error> {
+    event_tx
+        .unbounded_send(AgentEvent::AuthRequired {
+            choices: choices.to_vec(),
+            detail,
+        })
+        .ok();
+    while let Some(command) = command_rx.next().await {
+        let SessionCommand::Authenticate(method_id) = command else {
+            hold_command_during_login(command, pending, choices, event_tx);
+            continue;
+        };
+        match run_login(
+            connection, method_id, stderr, choices, command_rx, pending, event_tx,
+        )
+        .await?
+        {
+            LoginOutcome::Completed => return Ok(true),
+            LoginOutcome::Abandoned => return Ok(false),
+            LoginOutcome::Failed(reason) => {
+                event_tx
+                    .unbounded_send(AgentEvent::AuthRequired {
+                        choices: choices.to_vec(),
+                        detail: Some(reason),
+                    })
+                    .ok();
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// ACP リクエスト `future` を [`HANDSHAKE_TIMEOUT`] 付きで待つ薄いラッパ（各ハンドシェイクの入口）。
 async fn with_handshake_timeout<T>(
@@ -2159,6 +2574,9 @@ pub async fn prompt_once(command: &AgentCommand, prompt: &str) -> Result<String>
 /// 各値は表示名 or id（大文字小文字無視）。エージェントが広告していなければ黙って既定のままにする。
 #[derive(Debug, Clone, Default)]
 pub struct SessionPreferences {
+    /// `auth_required` の時に [`AgentEvent::AuthRequired`] を流し、UI のログインを待つ。`false` は
+    /// 待つ相手がいない呼び手（検証用の例など）向けで、従来どおり失敗で戻る。
+    pub login_prompt: bool,
     /// 権限モード（`session/set_mode`）。
     pub mode: Option<String>,
     /// モデル（`session/set_config_option`・category = Model）。
@@ -2220,7 +2638,7 @@ pub async fn run_session(
 pub async fn run_session_on(
     host: Arc<dyn Host>,
     command: AgentCommand,
-    preferences: SessionPreferences,
+    mut preferences: SessionPreferences,
     mut command_rx: mpsc::UnboundedReceiver<SessionCommand>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
 ) -> Result<()> {
@@ -2257,6 +2675,9 @@ pub async fn run_session_on(
         Some(_) => ConnectionRoute::Env,
         None => ConnectionRoute::None,
     };
+    // コネクタが使えずに起こし直した回数と、次の起動で最初に流す指示（[`Attempt::Restart`]）。
+    let mut restarts = 0;
+    let mut pending = std::collections::VecDeque::new();
     loop {
         let attempt = run_session_attempt(
             &host,
@@ -2264,12 +2685,24 @@ pub async fn run_session_on(
             &task_env,
             &preferences,
             route,
+            AttemptStart {
+                pending: std::mem::take(&mut pending),
+                restarts,
+            },
             &mut command_rx,
             &event_tx,
         )
         .await?;
         match attempt {
             Attempt::Finished => return Ok(()),
+            Attempt::Restart {
+                session_id,
+                pending: carried,
+            } => {
+                restarts += 1;
+                preferences.resume = Some(session_id);
+                pending = carried;
+            }
             Attempt::NeedsEnv => {
                 eprintln!(
                     "{} は providers/set を広告しない。接続を環境変数で渡して起こし直す",
@@ -2298,6 +2731,12 @@ enum Attempt {
     Finished,
     /// `providers/set` を広告しないエージェントだった（セッションは開いていない）。env で起こし直す。
     NeedsEnv,
+    /// コネクタが 1 つも使えなかった。`session_id` を `session/load` で引き継いで起こし直し、
+    /// `pending`（送り直す指示 + ターン中に届いた設定の変更）を最初に流す。
+    Restart {
+        session_id: String,
+        pending: std::collections::VecDeque<SessionCommand>,
+    },
 }
 
 /// `providers/set` を送る（`session/new` / `session/load` の前・issue #38 H3）。Rust の ACP crate が
@@ -2317,13 +2756,144 @@ async fn set_provider(
     .map(|_| ())
 }
 
+/// Claude Code の実行ファイルを差し替える環境変数（claude-agent-acp が読む）。
+const CLAUDE_EXECUTABLE_ENV: &str = "CLAUDE_CODE_EXECUTABLE";
+
+/// [`CLAUDE_EXECUTABLE_ENV`] の指定を使わなかったことを、会話へ知らせたか（アプリの起動ごとに 1 回）。
+/// 指定を直すまでどのスレッドでも同じことが起きるので、起こすたびに会話へ積まない（ログには毎回出す）。
+static MISSING_CLAUDE_EXECUTABLE_NOTICED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `CLAUDE_CODE_EXECUTABLE` が**無いファイル**を指していたら、その指定を使わない（指していた先を返す）。
+///
+/// アダプタはこの変数の値をそのまま Claude Code の実行ファイルとして起こす。無いファイルを指すと
+/// 「Claude Code native binary not found」で `session/new` も `session/load` も通らず、Claude の
+/// スレッドが 1 つも開けなくなる（2026-11-19 実機: launchd の環境に置いた `~/.local/bin/claude` を、
+/// npm で入れた側の `claude update` が消した）。空の値は、アダプタも SDK も「指定なし」と読み、
+/// アダプタに同梱の Claude Code で起きる（claude-agent-acp 0.73.0 / 0.108.1 のソースで確認）。
+///
+/// 見るのは子へ渡る値: `spec.env` が先、無ければこのプロセスの環境（launchd・シェルから継いだ物）。
+/// リモートは触らない（向こうの環境は起こすまで見えない）。試験はこのプロセスの環境を見ない
+/// （開発機の設定で結果を変えない）。
+fn ignore_missing_claude_executable(
+    host: &dyn Host,
+    command: &AgentCommand,
+    spec: &mut CommandSpec,
+) -> Option<PathBuf> {
+    if host.is_remote() || !command.is_claude_adapter() {
+        return None;
+    }
+    let inherited = (!cfg!(test))
+        .then(|| std::env::var(CLAUDE_EXECUTABLE_ENV).ok())
+        .flatten();
+    let missing = missing_claude_executable(
+        spec.env.get(CLAUDE_EXECUTABLE_ENV).map(String::as_str),
+        inherited.as_deref(),
+        // 「無い」と分かった時だけ無い扱い（権限などで読めないだけなら、指定をそのまま渡す）。
+        |path| match std::fs::metadata(path) {
+            Ok(_) => true,
+            Err(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        },
+    )?;
+    spec.env
+        .insert(CLAUDE_EXECUTABLE_ENV.to_string(), String::new());
+    Some(missing)
+}
+
+/// [`ignore_missing_claude_executable`] の判断。`configured` は `spec.env` の値、`inherited` は
+/// このプロセスの環境の値。`spec.env` に在れば（空でも）それが子へ渡る値で、空は「指定なし」。
+/// 絶対パスだけを確かめる（名前だけの指定は子の PATH で探されるので、ここでは決めない）。
+fn missing_claude_executable(
+    configured: Option<&str>,
+    inherited: Option<&str>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let value = configured.or(inherited).filter(|value| !value.is_empty())?;
+    let path = Path::new(value);
+    (path.is_absolute() && !exists(path)).then(|| path.to_path_buf())
+}
+
+/// Claude をスレッドのモデルで**起こす**ための env（`ANTHROPIC_MODEL`）。
+///
+/// 渡さないと Claude Code は `~/.claude/settings.json` の `model`（例 `fable[1m]`）で起き、
+/// `session/load` ではアダプタがそのモデルへ切り替え、続けて necoder が希望のモデルへ戻す。
+/// この往復が会話に `/model fable` → `/model opus` と記録され、エージェントを起こし直すたび
+/// （アイドル停止の後の送信など）に会話へ積もる。モデルはそれを「ユーザーが切り替えた」と読んで
+/// いた（2026-11-09）。起動時に渡せば最初から希望のモデルで起き、切り替えは起きない。
+///
+/// 接続（別の宛先）を渡すセッションでは触らない（モデル名の体系が宛先ごとに違う）。
+fn launch_model_env(
+    command: &AgentCommand,
+    preferences: &SessionPreferences,
+) -> BTreeMap<String, String> {
+    let model = preferences
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| {
+            !model.is_empty()
+                && !model.contains(char::is_whitespace)
+                && !model.eq_ignore_ascii_case("default")
+        })
+        .filter(|_| preferences.connection.is_none() && command.is_claude_adapter());
+    model
+        .map(|model| ("ANTHROPIC_MODEL".to_string(), model.to_lowercase()))
+        .into_iter()
+        .collect()
+}
+
+/// Codex も会話を読む**前**からスレッドのモデルで起こす。load 後の SetConfig だけでは、
+/// ローカルの既定モデルで再開したという警告が会話に残る。アダプタが new/load の両方へ渡す
+/// CODEX_CONFIG にモデルを足す。Chat・席の権限/MCP 制限を消さないよう、環境変数を重ねた後に
+/// オブジェクトを編集する。不正な設定は捨てずにエラーとし、値自体はエラーへ含めない。
+fn apply_codex_launch_model(
+    command: &AgentCommand,
+    preferences: &SessionPreferences,
+    spec: &mut CommandSpec,
+) -> Result<()> {
+    if !command.is_codex_adapter() || preferences.connection.is_some() {
+        return Ok(());
+    }
+    let Some(model) = preferences.model.as_deref().map(str::trim).filter(|model| {
+        !model.is_empty()
+            && !model.contains(char::is_whitespace)
+            && !model.eq_ignore_ascii_case("default")
+    }) else {
+        return Ok(());
+    };
+    let mut config = match spec.env.get("CODEX_CONFIG") {
+        Some(config) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(config)
+            .map_err(|_| {
+                anyhow::anyhow!("Codex の CODEX_CONFIG は JSON オブジェクトで指定してください")
+            })?,
+        None => serde_json::Map::new(),
+    };
+    config.insert("model".into(), model.into());
+    spec.env
+        .insert("CODEX_CONFIG".into(), serde_json::to_string(&config)?);
+    Ok(())
+}
+
+/// 1 回の起動に持ち込むもの（[`Attempt::Restart`] の続き）。
+struct AttemptStart {
+    /// セッションを開いたら最初に流す指示（送り直す指示と、前の起動のターン中に届いた設定の変更）。
+    pending: std::collections::VecDeque<SessionCommand>,
+    /// コネクタが使えずに起こし直した回数（最初の起動は 0）。
+    restarts: usize,
+}
+
 /// [`run_session_on`] の 1 回の起動（プロセスを起こして、セッションが終わるまで）。
+#[allow(clippy::too_many_arguments)]
 async fn run_session_attempt(
     host: &Arc<dyn Host>,
     command: &AgentCommand,
     task_env: &std::collections::HashMap<String, String>,
     preferences: &SessionPreferences,
     route: ConnectionRoute,
+    start: AttemptStart,
     command_rx: &mut mpsc::UnboundedReceiver<SessionCommand>,
     event_tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> Result<Attempt> {
@@ -2333,14 +2903,17 @@ async fn run_session_attempt(
         .filter(|_| route == ConnectionRoute::Env)
         .map(|connection| connection.env.clone())
         .unwrap_or_default();
-    let spec = CommandSpec::new(command.path.to_string_lossy(), &command.cwd)
+    let mut spec = CommandSpec::new(command.path.to_string_lossy(), &command.cwd)
         .args(command.args.clone())
+        // いちばん弱い層（task.env・agent_servers・プリセット・接続のどれでも上書きできる）。
+        .envs(launch_model_env(command, preferences))
         .envs(task_env.clone())
         .envs(command.env.clone())
         // プリセットの環境変数が後＝ユーザーの agent_servers 設定より優先（Chat の持ち込み遮断は設定で外せない）。
         .envs(preferences.preset.env.clone())
         // 接続の変数が最後（task.env・agent_servers・プリセットのどれにも上書きさせない）。
         .envs(connection_env);
+    apply_codex_launch_model(command, preferences, &mut spec)?;
     // 起動してすぐ落ちた時の stderr から伏せる値（env に加え、`providers/set` のヘッダ＝キー）。
     let mut secret_env = spec.env.clone();
     if let Some(provider) = preferences
@@ -2352,9 +2925,26 @@ async fn run_session_attempt(
             secret_env.insert(format!("CONNECTION_HEADER_{name}"), value.clone());
         }
     }
+    // 無いファイルを指す `CLAUDE_CODE_EXECUTABLE` は使わない（アダプタに同梱の Claude Code で起こす）。
+    if let Some(missing) = ignore_missing_claude_executable(host.as_ref(), command, &mut spec) {
+        let message = format!(
+            "{CLAUDE_EXECUTABLE_ENV} が指す {} が見つかりません。この指定は使わず、アダプタに同梱の Claude Code で起動します。",
+            missing.display()
+        );
+        eprintln!("{message}");
+        if !MISSING_CLAUDE_EXECUTABLE_NOTICED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            event_tx.unbounded_send(AgentEvent::Notice(message)).ok();
+        }
+    }
     // MCP の stdio サーバはエージェントと同じホストで起動される＝リモートでは接続元のコマンドを
     // 渡しても意味がない。判定はここで取る。
     let is_remote = host.is_remote();
+    let spawned_at = std::time::Instant::now();
+    let watch_connectors = preferences.preset.watch_connectors;
+    let AttemptStart {
+        pending: mut carried,
+        restarts,
+    } = start;
     let mut process = host
         .spawn_process(&spec)
         .with_context(|| format!("ACP agent を起動できない: {}", command.path.display()))?;
@@ -2364,6 +2954,8 @@ async fn run_session_attempt(
         blocking::Unblock::new(stdin),
         blocking::Unblock::new(stdout),
     );
+    // ログイン中に URL を読む（[`run_login`]）。
+    let login_stderr = process.stderr_tail();
 
     let cwd = command.cwd.clone();
     // セッションを開けたか（開く前の失敗だけを「起動してすぐ終わった」として理由を見せる）。
@@ -2380,6 +2972,19 @@ async fn run_session_attempt(
                 connection.send_request(initialize_request()).block_task(),
             )
             .await?;
+            // ACP でログインできる方式。空か、待つ相手がいなければ `auth_required` は普通の失敗。
+            let login_choices = if preferences.login_prompt {
+                auth_choices(&initialized.auth_methods)
+            } else {
+                Vec::new()
+            };
+            // ログイン待ちの間に届いた設定の変更（ターンの待ち行列へ引き継ぐ）。
+            let mut deferred: std::collections::VecDeque<SessionCommand> =
+                std::mem::take(&mut carried);
+            // この起動で最初の指示か（コネクタの一覧が揃うのを待つのは最初の 1 回だけ）。
+            let mut first_prompt = true;
+            // このセッションを開くまでにログインしたか（開いてから UI に知らせる）。
+            let mut logged_in = false;
             // 接続（issue #38 H3）: `providers/set` を `session/new` / `session/load` より前に送る。
             // 広告しないエージェントにはセッションを開かずに戻り、env で起こし直してもらう。
             if route == ConnectionRoute::Providers {
@@ -2439,54 +3044,82 @@ async fn run_session_attempt(
             let mut resumed_session = None;
             if let Some(previous) = resume_id {
                 use futures::future::FutureExt as _;
-                let mut replay_log = preferences
-                    .replay_history
-                    .then(|| history::ReplayLog::new(history::REPLAY_KEEP));
-                let mut session = connection
-                    .attach_session(v1::NewSessionResponse::new(previous.clone()), Vec::new())?;
-                let load = connection
-                    .send_request(
-                        v1::LoadSessionRequest::new(previous.clone(), &cwd)
-                            .mcp_servers(mcp_servers.clone())
-                            .meta(session_meta.clone()),
-                    )
-                    .block_task()
-                    .fuse();
-                futures::pin_mut!(load);
-                let loaded = loop {
-                    let update = session.read_update().fuse();
-                    futures::pin_mut!(update);
-                    futures::select_biased! {
-                        update = update => match update {
-                            // 履歴の再生。状態は流し、本文は畳む（replay_history の時）か捨てる。
-                            Ok(replayed) => {
-                                forward_replayed_state(replayed, &event_tx, replay_log.as_mut())
-                                    .await;
-                                continue;
-                            }
-                            Err(error) => break Err(error),
-                        },
-                        result = load => break result,
-                    }
-                };
-                while let Some(Ok(replayed)) = session.read_update().now_or_never() {
-                    forward_replayed_state(replayed, &event_tx, replay_log.as_mut()).await;
-                }
-                match loaded {
-                    Ok(loaded) => {
-                        if let Some(replay_log) = replay_log.take() {
-                            let (items, omitted) = replay_log.finish();
-                            event_tx
-                                .unbounded_send(AgentEvent::HistoryReplayed { items, omitted })
-                                .ok();
+                // 未ログインで load を断られた時は、ログインしてから 1 回だけ読み直す（会話を失わない）。
+                let mut may_retry_load = !login_choices.is_empty();
+                loop {
+                    let mut replay_log = preferences
+                        .replay_history
+                        .then(|| history::ReplayLog::new(history::REPLAY_KEEP));
+                    let mut session = connection.attach_session(
+                        v1::NewSessionResponse::new(previous.clone()),
+                        Vec::new(),
+                    )?;
+                    let load = connection
+                        .send_request(
+                            v1::LoadSessionRequest::new(previous.clone(), &cwd)
+                                .mcp_servers(mcp_servers.clone())
+                                .meta(session_meta.clone()),
+                        )
+                        .block_task()
+                        .fuse();
+                    futures::pin_mut!(load);
+                    let loaded = loop {
+                        let update = session.read_update().fuse();
+                        futures::pin_mut!(update);
+                        futures::select_biased! {
+                            update = update => match update {
+                                // 履歴の再生。状態は流し、本文は畳む（replay_history の時）か捨てる。
+                                Ok(replayed) => {
+                                    forward_replayed_state(replayed, &event_tx, replay_log.as_mut())
+                                        .await;
+                                    continue;
+                                }
+                                Err(error) => break Err(error),
+                            },
+                            result = load => break result,
                         }
-                        resumed_session = Some((session, loaded.modes, loaded.config_options));
+                    };
+                    while let Some(Ok(replayed)) = session.read_update().now_or_never() {
+                        forward_replayed_state(replayed, &event_tx, replay_log.as_mut()).await;
                     }
-                    Err(error) if acp::is_incoming_transport_closed(&error) => return Err(error),
-                    Err(error) => {
-                        eprintln!("ACP session/load に失敗（新規セッションで続行）: {error}");
-                        drop(session); // 仮のハンドラを外してから session/new へ
+                    match loaded {
+                        Ok(loaded) => {
+                            if let Some(replay_log) = replay_log.take() {
+                                let (items, omitted) = replay_log.finish();
+                                event_tx
+                                    .unbounded_send(AgentEvent::HistoryReplayed { items, omitted })
+                                    .ok();
+                            }
+                            resumed_session = Some((session, loaded.modes, loaded.config_options));
+                        }
+                        Err(error) if acp::is_incoming_transport_closed(&error) => {
+                            return Err(error)
+                        }
+                        Err(error) if may_retry_load && is_auth_required(&error) => {
+                            may_retry_load = false;
+                            drop(session); // 仮のハンドラを外してからログインへ
+                            if !wait_for_login(
+                                &connection,
+                                None,
+                                &login_stderr,
+                                &login_choices,
+                                &mut *command_rx,
+                                &mut deferred,
+                                &event_tx,
+                            )
+                            .await?
+                            {
+                                return Ok(Attempt::Finished);
+                            }
+                            logged_in = true;
+                            continue;
+                        }
+                        Err(error) => {
+                            eprintln!("ACP session/load に失敗（新規セッションで続行）: {error}");
+                            drop(session); // 仮のハンドラを外してから session/new へ
+                        }
                     }
+                    break;
                 }
             }
             let resumed = resumed_session.is_some();
@@ -2495,14 +3128,39 @@ async fn run_session_attempt(
                 None => {
                     // セッションを手動生成する（`start_session` は応答の `config_options` を捨てるため）。
                     // NewSessionResponse から config_options を取り出してから attach する。
-                    let response = connection
-                        .send_request(
-                            v1::NewSessionRequest::new(&cwd)
-                                .mcp_servers(mcp_servers)
-                                .meta(session_meta),
-                        )
-                        .block_task()
-                        .await?;
+                    let response = loop {
+                        let attempt = connection
+                            .send_request(
+                                v1::NewSessionRequest::new(&cwd)
+                                    .mcp_servers(mcp_servers.clone())
+                                    .meta(session_meta.clone()),
+                            )
+                            .block_task()
+                            .await;
+                        match attempt {
+                            Ok(response) => break response,
+                            Err(error) if !login_choices.is_empty() && is_auth_required(&error) => {
+                                // ログインが通ったのに断られたら、その理由をカードに出す
+                                // （例: 方式は選べたが GEMINI_API_KEY が無い）。
+                                let detail = logged_in.then(|| auth_failure_text(&error));
+                                if !wait_for_login(
+                                    &connection,
+                                    detail,
+                                    &login_stderr,
+                                    &login_choices,
+                                    &mut *command_rx,
+                                    &mut deferred,
+                                    &event_tx,
+                                )
+                                .await?
+                                {
+                                    return Ok(Attempt::Finished);
+                                }
+                                logged_in = true;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
                     let modes_state = response.modes.clone();
                     let config_options = response.config_options.clone();
                     let session = connection.attach_session(response, Vec::new())?;
@@ -2510,6 +3168,9 @@ async fn run_session_attempt(
                 }
             };
             opened.store(true, std::sync::atomic::Ordering::SeqCst);
+            if logged_in {
+                event_tx.unbounded_send(AgentEvent::AuthLoginCompleted).ok();
+            }
             // 実行中のターンへの差し込み（`_session/steering`）を受けるか。initialize の実物で決める。
             let steerable = steering_supported(initialized.meta.as_ref());
             event_tx
@@ -2649,10 +3310,8 @@ async fn run_session_attempt(
             // ターン中に `session/cancel` を送るための ID（`session` はターン中
             // `read_update` で可変借用されるので、先に控えておく）。
             let session_id = session.session_id().clone();
-            // ターン中に届いた非 Cancel コマンド（モデル変更等）を落とさないための待ち行列。
-            // ターンが畳まれてから順に処理する。
-            let mut deferred: std::collections::VecDeque<SessionCommand> =
-                std::collections::VecDeque::new();
+            // `deferred`: ターン中に届いた非 Cancel コマンド（モデル変更等）を落とさないための待ち行列。
+            // ターンが畳まれてから順に処理する（ログイン待ちの間に届いた分から続く）。
             // 応答を待っている差し込み（ターンを跨いで見張る）。
             let mut steering = Steering::new();
 
@@ -2733,6 +3392,34 @@ async fn run_session_attempt(
                     SessionCommand::PromptWithImages { text, images } => (text, images),
                     // ターン外の cancel は畳む対象が無いので黙って捨てる。
                     SessionCommand::Cancel => continue,
+                    // 開いたセッションでトークンが切れた時のログイン。通ったら UI が最後の発話を送り直す。
+                    SessionCommand::Authenticate(method_id) => {
+                        match run_login(
+                            &connection,
+                            method_id,
+                            &login_stderr,
+                            &login_choices,
+                            &mut *command_rx,
+                            &mut deferred,
+                            &event_tx,
+                        )
+                        .await?
+                        {
+                            LoginOutcome::Completed => {
+                                event_tx.unbounded_send(AgentEvent::AuthLoginCompleted).ok();
+                            }
+                            LoginOutcome::Failed(reason) => {
+                                event_tx
+                                    .unbounded_send(AgentEvent::AuthRequired {
+                                        choices: login_choices.clone(),
+                                        detail: Some(reason),
+                                    })
+                                    .ok();
+                            }
+                            LoginOutcome::Abandoned => break,
+                        }
+                        continue;
+                    }
                     // 差し込む先のターンが無い。送らずに返す（UI が普通の送信として送り直す）。
                     SessionCommand::Steer { id, .. } => {
                         event_tx
@@ -2783,6 +3470,31 @@ async fn run_session_attempt(
                 // タスクアクター経由で接続ドライバごと落ち、「ACP セッションが異常終了」になる。
                 // 自前送信して応答をターンループで待てば、失敗を**そのターンだけ**に留められる
                 // （応答が返せている＝接続もプロセスも生きているので、セッションを維持して再送できる）。
+                // コネクタを見張るセッションは、起こしてすぐの指示を一覧が揃うまで待たせる
+                // （[`connector_grace`]）。先張り・入力中に起こしたなら、たいてい待ちは残っていない。
+                if watch_connectors && std::mem::take(&mut first_prompt) {
+                    let grace = connector_grace(restarts);
+                    let waited = spawned_at.elapsed();
+                    if waited < grace {
+                        let rest = grace - waited;
+                        blocking::unblock(move || std::thread::sleep(rest)).await;
+                    }
+                }
+                // 起こし直す時に同じ指示を送り直せるよう、送る前に控えておく。
+                let resend = watch_connectors.then(|| {
+                    if images.is_empty() {
+                        SessionCommand::Prompt(prompt.clone())
+                    } else {
+                        SessionCommand::PromptWithImages {
+                            text: prompt.clone(),
+                            images: images.clone(),
+                        }
+                    }
+                });
+                // 起こし直すと決めたターン。以後の更新は UI へ流さず（捨てる先へ流す）、終端で
+                // [`Attempt::Restart`] を返す。権限の問いは受け手が居ないので取り消し扱いになる。
+                let mut restarting = false;
+                let (discard_tx, _discarded) = mpsc::unbounded::<AgentEvent>();
                 let prompt_response = connection
                     .send_request(v1::PromptRequest::new(
                         session_id.clone(),
@@ -2820,6 +3532,8 @@ async fn run_session_attempt(
                     };
                     let update = match turn_event {
                         TurnEvent::Command(Some(SessionCommand::Cancel)) => {
+                            // 人が止めた。起こし直しの途中でも、送り直さずに普通に畳む。
+                            restarting = false;
                             // 通知なので応答は無い。エージェントが `StopReason::Cancelled` を
                             // 返してターンを畳む → 下の StopReason 分岐で TurnEnded が流れる。
                             connection
@@ -2890,6 +3604,18 @@ async fn run_session_attempt(
                         }
                         // ターンの終端。中断（拒否/キャンセル）は「注意を要する終わり方」として
                         // 区別する。上限到達・未知バリアントは完了扱い（会話は続けられる）。
+                        TurnEvent::PromptFinished(Ok(_)) | TurnEvent::PromptFinished(Err(_))
+                            if restarting =>
+                        {
+                            steering.release_waiting(&event_tx);
+                            if let Some(resend) = resend {
+                                deferred.push_front(resend);
+                            }
+                            return Ok(Attempt::Restart {
+                                session_id: session_id.to_string(),
+                                pending: std::mem::take(&mut deferred),
+                            });
+                        }
                         TurnEvent::PromptFinished(Ok(response)) => {
                             let end = match response.stop_reason {
                                 v1::StopReason::Refusal | v1::StopReason::Cancelled => {
@@ -2932,12 +3658,51 @@ async fn run_session_attempt(
                             event_tx
                                 .unbounded_send(AgentEvent::Failed(error.to_string()))
                                 .ok();
+                            // 動いていたセッションでログインが切れた。方式を見せて選び直してもらう。
+                            if !login_choices.is_empty() && is_auth_required(&error) {
+                                event_tx
+                                    .unbounded_send(AgentEvent::AuthRequired {
+                                        choices: login_choices.clone(),
+                                        detail: None,
+                                    })
+                                    .ok();
+                            }
                             break;
                         }
                     };
                     // 通知（本文・ツール・状態）とリクエスト（権限確認・Elicitation）を捌く。リクエストは
                     // 応答するまで返らない＝ターンは正しくブロックされる（agent 側も待っている）。
-                    handle_session_message(update, &event_tx).await?;
+                    let sink = if restarting { &discard_tx } else { &event_tx };
+                    let report = handle_session_message(update, sink).await?;
+                    let Some(report) = report.filter(|_| watch_connectors && !restarting) else {
+                        continue;
+                    };
+                    if report.any_listed() {
+                        remember_connectors(true);
+                    }
+                    match judge_connectors(&report, connectors_expected(), restarts) {
+                        ConnectorVerdict::Fine => {}
+                        ConnectorVerdict::Restart => {
+                            eprintln!(
+                                "claude.ai のコネクタが 1 つも使えない（起こし直し {} 回目）",
+                                restarts + 1
+                            );
+                            restarting = true;
+                            connection
+                                .send_notification(v1::CancelNotification::new(session_id.clone()))
+                                .ok();
+                            event_tx
+                                .unbounded_send(AgentEvent::ConnectorsReconnecting)
+                                .ok();
+                        }
+                        ConnectorVerdict::GiveUp => {
+                            // 起こし直しても空＝本当に無い（外した）のかもしれない。次からは待たない。
+                            remember_connectors(false);
+                            event_tx
+                                .unbounded_send(AgentEvent::ConnectorsUnavailable)
+                                .ok();
+                        }
+                    }
                 }
             }
             Ok::<Attempt, acp::Error>(Attempt::Finished)
@@ -2968,20 +3733,34 @@ async fn run_session_attempt(
 /// 待機中で同じ道**を通す — 待機中に届いた更新も、ターン中と同じ写像（[`session_update_events`]）で
 /// UI へ流れる。リクエストは応答するまで返らない＝呼び出し側のループもそのぶん止まる
 /// （エージェント側も待っている）。
+///
+/// 戻り値はコネクタの一覧（その 1 通がターンの始めの `system/init` だった時だけ）。
 async fn handle_session_message(
     message: acp::SessionMessage,
     event_tx: &mpsc::UnboundedSender<AgentEvent>,
-) -> Result<(), acp::Error> {
+) -> Result<Option<ConnectorReport>, acp::Error> {
     let acp::SessionMessage::SessionMessage(dispatch) = message else {
         // StopReason は `send_prompt` 経由でしか流れず、ここは自前送信（PromptFinished で終端を
         // 受ける）なので届かない。将来のバリアント（enum は #[non_exhaustive]）ともども無視する。
-        return Ok(());
+        return Ok(None);
     };
+    let mut connectors = None;
     acp::util::MatchDispatch::new(dispatch)
         .if_notification(async |notification: v1::SessionNotification| {
             session_update_events(notification.update, |event| {
                 event_tx.unbounded_send(event).ok();
             });
+            Ok(())
+        })
+        .await
+        // ターンの始めの SDK `system/init`（コネクタを見張るセッションだけが受け取る）。
+        .if_notification(async |notification: ClaudeSdkMessage| {
+            if let Some(report) = connector_report(&notification.message) {
+                event_tx
+                    .unbounded_send(AgentEvent::Connectors(report.clone()))
+                    .ok();
+                connectors = Some(report);
+            }
             Ok(())
         })
         .await
@@ -3001,7 +3780,8 @@ async fn handle_session_message(
             },
         )
         .await
-        .otherwise_ignore()
+        .otherwise_ignore()?;
+    Ok(connectors)
 }
 
 /// `session/load` が再生する履歴のうち、**状態**（[`is_session_state_event`]）だけを UI へ流す。
@@ -3631,6 +4411,338 @@ async fn handle_elicitation_request(
 
 #[cfg(test)]
 mod tests {
+    /// SDK の `system/init` から claude.ai のコネクタだけを状態ごとに分ける（本人がオフにした物は数えない）。
+    #[test]
+    fn the_init_message_is_read_into_a_connector_report() {
+        let message = serde_json::json!({
+            "type": "system", "subtype": "init",
+            "mcp_servers": [
+                {"name": "claude.ai Gmail", "status": "connected"},
+                {"name": "claude.ai Figma", "status": "pending"},
+                {"name": "claude.ai Stripe", "status": "needs-auth"},
+                {"name": "claude.ai Drive", "status": "failed"},
+                {"name": "claude.ai Canva", "status": "disabled"},
+                {"name": "necoder", "status": "connected"},
+            ],
+        });
+        let report = super::connector_report(&message).expect("init");
+        assert_eq!(report.connected, ["claude.ai Gmail"]);
+        assert_eq!(report.pending, ["claude.ai Figma"]);
+        assert_eq!(report.needs_auth, ["claude.ai Stripe"]);
+        assert_eq!(report.failed, ["claude.ai Drive"]);
+        assert!(!report.none_usable());
+        let other = serde_json::json!({"type": "assistant"});
+        assert!(super::connector_report(&other).is_none());
+    }
+
+    /// 起こし直すのは「あるはずなのに 1 つも使えない」時だけ。2 回やってもだめなら諦める。
+    #[test]
+    fn connectors_are_restarted_only_when_expected_and_missing() {
+        use super::{judge_connectors, ConnectorReport, ConnectorVerdict};
+        let empty = ConnectorReport::default();
+        let failed = ConnectorReport {
+            failed: vec!["claude.ai Gmail".to_string()],
+            ..ConnectorReport::default()
+        };
+        let connecting = ConnectorReport {
+            pending: vec!["claude.ai Gmail".to_string()],
+            ..ConnectorReport::default()
+        };
+        assert_eq!(judge_connectors(&empty, true, 0), ConnectorVerdict::Restart);
+        assert_eq!(
+            judge_connectors(&failed, true, 1),
+            ConnectorVerdict::Restart
+        );
+        assert_eq!(judge_connectors(&empty, true, 2), ConnectorVerdict::GiveUp);
+        assert_eq!(judge_connectors(&empty, false, 0), ConnectorVerdict::Fine);
+        assert_eq!(
+            judge_connectors(&connecting, true, 0),
+            ConnectorVerdict::Fine
+        );
+    }
+
+    /// 偽エージェント: 1 本目のプロセスはコネクタの一覧が空の init を送り（取り損ねた状態）、
+    /// 本文を 1 つ漏らしてから cancel を待つ。2 本目（`session/load`）は繋がった init と答えを返す。
+    const AGENT_THAT_MISSES_CONNECTORS: &str = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def chunk(sid, text):
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": sid,
+                     "update": {"sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": text}}}})
+
+def init(sid, servers):
+    send({"jsonrpc": "2.0", "method": "_claude/sdkMessage",
+          "params": {"sessionId": sid,
+                     "message": {"type": "system", "subtype": "init", "mcp_servers": servers}}})
+
+loaded = False
+pending = None
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid,
+              "result": {"protocolVersion": params.get("protocolVersion", 1),
+                         "agentCapabilities": {"loadSession": True}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "s1"}})
+    elif method == "session/load":
+        loaded = True
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        text = params["prompt"][0]["text"]
+        if not loaded:
+            init(sid, [])
+            chunk(sid, "leaked")
+            pending = rid
+        else:
+            init(sid, [{"name": "claude.ai Gmail", "status": "connected"}])
+            chunk(sid, "answer:" + text)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            sys.exit(0)
+    elif method == "session/cancel" and pending is not None:
+        send({"jsonrpc": "2.0", "id": pending, "result": {"stopReason": "cancelled"}})
+        sys.exit(0)
+"#;
+
+    /// コネクタを取り損ねたプロセスは、ターンを畳んで起こし直し、同じ指示を送り直す。UI には
+    /// 「起こし直す」の一言と最後の答えだけが届き、畳んだターンの本文・終端は届かない。
+    #[test]
+    fn a_session_that_missed_its_connectors_is_restarted_and_the_prompt_resent() {
+        super::CONNECTORS_EXPECTED_FOR_TEST.set(Some(true));
+        let preferences = SessionPreferences {
+            preset: super::preset::SessionPreset {
+                watch_connectors: true,
+                ..super::preset::SessionPreset::default()
+            },
+            ..SessionPreferences::default()
+        };
+        let Some((outcome, events)) = run_fake_agent_until_session_ends(
+            AGENT_THAT_MISSES_CONNECTORS,
+            preferences,
+            Some("Gmail を見て"),
+        ) else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        super::CONNECTORS_EXPECTED_FOR_TEST.set(None);
+        outcome.expect("正常に畳む");
+        let chunks: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::AgentChunk(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks, ["answer:Gmail を見て"], "{events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::ConnectorsReconnecting))
+                .count(),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, AgentEvent::TurnEnded { .. }))
+                .count(),
+            1,
+            "畳んだターンの終端は UI に届かない: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::SessionStarted { session_id, resumed: true, .. } if session_id == "s1"
+            )),
+            "同じ会話を session/load で引き継ぐ: {events:?}"
+        );
+    }
+
+    /// Claude はスレッドのモデルで起こす（起こし直すたびに `/model fable` → `/model opus` が会話へ
+    /// 積もらない）。Claude 以外・接続つき・既定のままのスレッドには何も足さない。
+    #[test]
+    fn claude_is_launched_on_the_thread_model() {
+        let claude = || {
+            super::AgentCommand::new(
+                "/usr/bin/npx".into(),
+                vec!["@agentclientprotocol/claude-agent-acp@0.84.0".into()],
+                "/tmp".into(),
+            )
+        };
+        let wants = |model: &str| super::SessionPreferences {
+            model: Some(model.to_string()),
+            ..Default::default()
+        };
+        let env = super::launch_model_env(&claude(), &wants("opus[1m]"));
+        assert_eq!(
+            env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("opus[1m]")
+        );
+        assert!(super::launch_model_env(&claude(), &wants("default")).is_empty());
+        assert!(super::launch_model_env(&claude(), &wants("Opus 5.5")).is_empty());
+        assert!(
+            super::launch_model_env(&claude(), &super::SessionPreferences::default()).is_empty()
+        );
+        let codex = super::AgentCommand::new("codex-acp".into(), Vec::new(), "/tmp".into());
+        assert!(super::launch_model_env(&codex, &wants("gpt-6.1-sol")).is_empty());
+    }
+
+    /// 起動時のモデル指定は Chat・席が渡す制限や MCP を壊さず、既存の model だけを置き換える。
+    #[test]
+    fn codex_launch_model_preserves_preset_config() {
+        for (path, args) in [
+            ("/agents/codex-acp", Vec::new()),
+            ("npx", vec!["@agentclientprotocol/codex-acp@2.6.0".into()]),
+        ] {
+            let command = AgentCommand::new(path.into(), args, "/tmp".into());
+            let preferences = SessionPreferences {
+                model: Some("gpt-6.1-sol".into()),
+                ..Default::default()
+            };
+            let original = serde_json::json!({
+                "model": "gpt-5.6-sol",
+                "developer_instructions": "Chat の指示",
+                "features": {"multi_agent": false},
+                "mcp_servers": {"external": {"enabled": false}},
+                "apps": {"_default": {"enabled": false}},
+            });
+            let mut spec =
+                CommandSpec::new(path, "/tmp").envs([("CODEX_CONFIG", original.to_string())]);
+            super::apply_codex_launch_model(&command, &preferences, &mut spec).expect("設定できる");
+            let config: serde_json::Value =
+                serde_json::from_str(&spec.env["CODEX_CONFIG"]).expect("JSON");
+            let mut expected = original;
+            expected["model"] = "gpt-6.1-sol".into();
+            assert_eq!(config, expected);
+        }
+    }
+
+    /// 未選択・表示名・別エージェントは既存の起動設定のまま。不正な JSON は黙って消さない。
+    #[test]
+    fn codex_launch_model_leaves_defaults_and_rejects_invalid_config() {
+        let codex = AgentCommand::new("codex-acp".into(), Vec::new(), "/tmp".into());
+        for model in [None, Some(""), Some("default"), Some("GPT-6.1 Sol")] {
+            let preferences = SessionPreferences {
+                model: model.map(str::to_owned),
+                ..Default::default()
+            };
+            let mut spec = CommandSpec::new("codex-acp", "/tmp");
+            super::apply_codex_launch_model(&codex, &preferences, &mut spec).expect("既定のまま");
+            assert!(spec.env.is_empty());
+        }
+        let preferences = SessionPreferences {
+            model: Some("gpt-6.1-sol".into()),
+            ..Default::default()
+        };
+        let other = AgentCommand::new("other-acp".into(), Vec::new(), "/tmp".into());
+        let mut spec = CommandSpec::new("other-acp", "/tmp");
+        super::apply_codex_launch_model(&other, &preferences, &mut spec).expect("対象外");
+        assert!(spec.env.is_empty());
+        let connected = SessionPreferences {
+            connection: Some(glm_for_claude_code()),
+            ..preferences.clone()
+        };
+        super::apply_codex_launch_model(&codex, &connected, &mut spec).expect("接続の設定を保つ");
+        assert!(spec.env.is_empty());
+        for invalid in ["not json", "[]", "null", "\"private-config-value\""] {
+            let mut spec = CommandSpec::new("codex-acp", "/tmp").envs([("CODEX_CONFIG", invalid)]);
+            let error = super::apply_codex_launch_model(&codex, &preferences, &mut spec)
+                .expect_err("不正な設定は知らせる");
+            assert!(!format!("{error:#}").contains("private-config-value"));
+            assert_eq!(spec.env["CODEX_CONFIG"], invalid);
+        }
+    }
+
+    /// load 後に切り替えても遅い。別プロセスが session/load を受けた時点で選択モデルが
+    /// CODEX_CONFIG に入り、Chat の制限も残っていることを確認する（モデル API は呼ばない）。
+    #[test]
+    fn codex_resume_receives_the_thread_model_before_loading() {
+        const AGENT: &str = r#"
+import json, os
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+config = json.loads(os.environ.get("CODEX_CONFIG", "{}"))
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+    elif method in ("session/load", "session/new"):
+        assert config.get("model") == "gpt-6.1-sol", "wrong startup model"
+        assert config.get("features") == {"multi_agent": False}, "lost preset"
+        result = {"sessionId": "previous"} if method == "session/new" else {}
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "previous", "update": {"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": config["model"]}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        break
+    else:
+        continue
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+"#;
+        let Some(mut command) = fake_agent_command(AGENT) else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        // Python を起こしつつ、起動コマンドは codex-acp として識別させる。
+        command.args.push("codex-acp".into());
+        command
+            .env
+            .insert("CODEX_CONFIG".into(), r#"{"model":"gpt-5.6-sol"}"#.into());
+        let mut preferences = SessionPreferences {
+            model: Some("gpt-6.1-sol".into()),
+            resume: Some("previous".into()),
+            ..Default::default()
+        };
+        preferences.preset.env.insert(
+            "CODEX_CONFIG".into(),
+            r#"{"features":{"multi_agent":false}}"#.into(),
+        );
+        let (command_tx, command_rx) = mpsc::unbounded();
+        let (event_tx, mut event_rx) = mpsc::unbounded();
+        command_tx
+            .unbounded_send(SessionCommand::Prompt("続き".into()))
+            .expect("送れる");
+        let (outcome, events) = futures::executor::block_on(async move {
+            let session = run_session(command, preferences, command_rx, event_tx);
+            let collect = async move {
+                let mut events = Vec::new();
+                while let Some(event) = event_rx.next().await {
+                    events.push(event);
+                }
+                drop(command_tx);
+                events
+            };
+            futures::join!(session, collect)
+        });
+        outcome.expect("同じモデルで再開できる");
+        assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::SessionStarted { session_id, resumed: true, .. } if session_id == "previous"
+        )), "{events:?}");
+        assert!(
+            events.iter().any(|event| matches!(event,
+                AgentEvent::AgentChunk(text) if text == "gpt-6.1-sol"
+            )),
+            "{events:?}"
+        );
+    }
+
     /// 認証切れの判定: claude-agent-acp の実文言（OAuth 失効）と Codex/Copilot 系の定型句を拾い、
     /// API のストリーミング切断・タイムアウトなど**再ログインで直らない失敗**は拾わない。
     #[test]
@@ -3641,6 +4753,8 @@ mod tests {
         ));
         assert!(super::is_auth_failure("Not logged in. Run `codex login`."));
         assert!(super::is_auth_failure("401 Unauthorized"));
+        // ACP の `-32000` の定型文（Antigravity の `session/new` の実物）。
+        assert!(super::is_auth_failure("Authentication required"));
         assert!(super::is_auth_failure(
             "Invalid API key · Please run /login"
         ));
@@ -3747,6 +4861,43 @@ mod tests {
         );
     }
 
+    /// レジストリの項目が binary と npx の両方を載せていても（claude-acp の今の形）、組み込みは npm の版を
+    /// レジストリから取る。binary を先に選ぶ `launch()` で判断していた間は、組み込みの既定の版
+    /// （0.73.0）に戻ったままだった（2026-11-19）。
+    #[test]
+    fn registry_npm_version_is_used_even_when_a_binary_is_listed() {
+        if find_in_path("npx").is_none() {
+            return;
+        }
+        // このマシンのキーで binary を載せる（別のキーだと、直す前でも npx が選ばれて試験にならない）。
+        let Some(platform) = registry::platform_key() else {
+            return;
+        };
+        let registry = registry::parse(&format!(
+            r#"{{"version":"1.0.0","agents":[
+              {{"id":"claude-acp","name":"Claude Agent","version":"99.0.0","description":"",
+               "distribution":{{
+                 "binary":{{"{platform}":{{"archive":"https://example.invalid/claude.zip",
+                                           "cmd":"./claude-agent-acp"}}}},
+                 "npx":{{"package":"@agentclientprotocol/claude-agent-acp@99.0.0"}}}}}}
+            ]}}"#
+        ))
+        .expect("サンプルを読める");
+        let entry = registry.agent("claude-acp").expect("在る");
+        assert!(
+            matches!(entry.launch(), Some(registry::Launch::Binary { .. })),
+            "このマシンの起動は binary が先（前提）"
+        );
+        let resolved = claude()
+            .resolve_command(".", None, Some(&registry))
+            .expect("レジストリから解決する");
+        let spec = resolved.args.join(" ");
+        assert!(
+            spec.contains("0.0.0 - 99.0.0"),
+            "レジストリの npm の版が使われていない: {spec}"
+        );
+    }
+
     #[test]
     fn registry_env_only_override_keeps_registry_command() {
         if find_in_path("npx").is_none() {
@@ -3770,6 +4921,155 @@ mod tests {
             Some("1")
         );
         assert_eq!(resolved.env.get("EXTRA").map(String::as_str), Some("yes"));
+    }
+
+    /// 無いファイルを指す絶対パスだけを「無い」と決める。在るファイル・名前だけの指定・空・未設定は
+    /// 触らない。`spec.env` の値がこのプロセスの環境より先（空で上書きしてあれば、継いだ値は見ない）。
+    #[test]
+    fn a_missing_claude_executable_is_judged_from_the_value_the_child_receives() {
+        let root = std::env::temp_dir();
+        let present = root.join("necoder-present-claude");
+        let gone = root.join("necoder-gone-claude");
+        let judge = |configured: Option<&Path>, inherited: Option<&Path>| {
+            super::missing_claude_executable(
+                configured.and_then(Path::to_str),
+                inherited.and_then(Path::to_str),
+                |path| path == present,
+            )
+        };
+        assert_eq!(judge(None, Some(&gone)), Some(gone.clone()));
+        assert_eq!(judge(Some(&gone), None), Some(gone.clone()));
+        assert_eq!(judge(Some(&gone), Some(&present)), Some(gone.clone()));
+        // 在るファイルはそのまま使う。
+        assert_eq!(judge(None, Some(&present)), None);
+        assert_eq!(judge(Some(&present), Some(&gone)), None);
+        // 空で上書きしてあれば「指定なし」（継いだ値へ戻らない）。
+        assert_eq!(judge(Some(Path::new("")), Some(&gone)), None);
+        // 未設定と、名前だけの指定（子の PATH で探される）。
+        assert_eq!(judge(None, None), None);
+        assert_eq!(judge(None, Some(Path::new("claude"))), None);
+    }
+
+    /// 無いファイルを指す `CLAUDE_CODE_EXECUTABLE` は空にして渡す（アダプタは同梱の Claude Code で起きる）。
+    /// 在るファイルを指す指定と、Claude 以外のアダプタには触らない。
+    #[test]
+    fn a_dead_claude_executable_override_is_blanked_for_the_claude_adapter_only() {
+        let directory = tempfile::tempdir().expect("一時フォルダを作れる");
+        let present = directory.path().join("claude");
+        std::fs::write(&present, "").expect("書ける");
+        let gone = directory.path().join("removed").join("claude");
+        let host = LocalHost::shared();
+        let claude = AgentCommand::new("claude-agent-acp".into(), Vec::new(), "/tmp".into());
+        let codex = AgentCommand::new("codex-acp".into(), Vec::new(), "/tmp".into());
+        let spec_pointing_at = |target: &Path| {
+            CommandSpec::new("agent", "/tmp").envs([(
+                super::CLAUDE_EXECUTABLE_ENV,
+                target.to_string_lossy().into_owned(),
+            )])
+        };
+
+        let mut spec = spec_pointing_at(&gone);
+        assert_eq!(
+            super::ignore_missing_claude_executable(host.as_ref(), &claude, &mut spec),
+            Some(gone.clone())
+        );
+        assert_eq!(spec.env[super::CLAUDE_EXECUTABLE_ENV], "");
+
+        let mut spec = spec_pointing_at(&present);
+        assert_eq!(
+            super::ignore_missing_claude_executable(host.as_ref(), &claude, &mut spec),
+            None
+        );
+        assert_eq!(
+            spec.env[super::CLAUDE_EXECUTABLE_ENV],
+            present.to_string_lossy()
+        );
+
+        let mut spec = spec_pointing_at(&gone);
+        assert_eq!(
+            super::ignore_missing_claude_executable(host.as_ref(), &codex, &mut spec),
+            None
+        );
+        assert_eq!(
+            spec.env[super::CLAUDE_EXECUTABLE_ENV],
+            gone.to_string_lossy()
+        );
+    }
+
+    /// 無いファイルを指す `CLAUDE_CODE_EXECUTABLE`（launchd の環境に残った古い指定など）で Claude の
+    /// セッションを止めない。アダプタには空の値が渡り、会話に 1 行知らせる。本物のアダプタは、渡された
+    /// パスを起こそうとして `session/new` で失敗していた（2026-11-19 実機）。
+    #[test]
+    fn a_dead_claude_executable_override_does_not_stop_the_session() {
+        const AGENT: &str = r#"
+import json, os
+
+def send(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif method == "session/new":
+        # 空の値でも未設定でもよい（消えたパスが届かないことだけを見る）。
+        assert not os.environ.get("CLAUDE_CODE_EXECUTABLE"), "dead override reached the adapter"
+        result = {"sessionId": "s1"}
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "started"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        break
+    else:
+        continue
+    send({"jsonrpc": "2.0", "id": rid, "result": result})
+"#;
+        let Some(mut command) = fake_agent_command(AGENT) else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        // Python を起こしつつ、起動コマンドは claude-agent-acp として識別させる。
+        command.args.push("claude-agent-acp".into());
+        let directory = tempfile::tempdir().expect("一時フォルダを作れる");
+        let gone = directory.path().join("removed").join("claude");
+        command.env.insert(
+            super::CLAUDE_EXECUTABLE_ENV.into(),
+            gone.to_string_lossy().into_owned(),
+        );
+        let (command_tx, command_rx) = mpsc::unbounded();
+        let (event_tx, mut event_rx) = mpsc::unbounded();
+        command_tx
+            .unbounded_send(SessionCommand::Prompt("始めて".into()))
+            .expect("送れる");
+        let (outcome, events) = futures::executor::block_on(async move {
+            let session = run_session(command, SessionPreferences::default(), command_rx, event_tx);
+            let collect = async move {
+                let mut events = Vec::new();
+                while let Some(event) = event_rx.next().await {
+                    events.push(event);
+                }
+                drop(command_tx);
+                events
+            };
+            futures::join!(session, collect)
+        });
+        outcome.expect("指定が無い時と同じように始まる");
+        assert!(
+            events.iter().any(|event| matches!(event,
+                AgentEvent::AgentChunk(text) if text == "started"
+            )),
+            "{events:?}"
+        );
+        // この試験だけが知らせを出す（他の試験は指定を渡さず、試験はプロセスの環境を見ない）。
+        let gone = gone.to_string_lossy();
+        assert!(
+            events.iter().any(|event| matches!(event,
+                AgentEvent::Notice(message) if message.contains(gone.as_ref())
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -4345,6 +5645,280 @@ for line in sys.stdin:
                 .iter()
                 .any(|event| matches!(event, AgentEvent::Failed(_))),
             "transport 断を Failed として二重に報告しない: {events:?}"
+        );
+    }
+
+    /// 偽エージェント: ACP でログインする。`GATE` の要求だけログインするまで `-32000` で断る。
+    /// `oauth` は標準エラーへ URL を出してから通り、`bad` は理由つきで断る。
+    const AGENT_THAT_NEEDS_LOGIN: &str = r#"
+import json, sys, time
+logged_in = False
+GATE = "GATE_METHOD"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def refuse(rid):
+    send({"jsonrpc": "2.0", "id": rid,
+          "error": {"code": -32000, "message": "Authentication required"}})
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": params.get("protocolVersion", 1),
+            "agentCapabilities": {"loadSession": True},
+            "authMethods": [
+                {"id": "oauth", "name": "Log in with Google", "description": "x"},
+                {"id": "bad", "name": "Broken method"}]}})
+    elif method == "authenticate":
+        if params.get("methodId") == "bad":
+            send({"jsonrpc": "2.0", "id": rid, "error": {
+                "code": -32000, "message": "Authentication required",
+                "data": {"message": "API key is not set"}}})
+        else:
+            sys.stderr.write("Open the following link: https://accounts.example/auth?state=1\n")
+            sys.stderr.flush()
+            time.sleep(0.7)
+            logged_in = True
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == GATE and not logged_in:
+        refuse(rid)
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-new"}})
+    elif method == "session/load":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+"#;
+
+    /// [`AGENT_THAT_NEEDS_LOGIN`] を、イベントへの反応（`react`）で進める。反応が `Err(())` を返したら
+    /// 送信路を捨てて終わる（UI のやめる操作と同じ）。
+    fn drive_login_agent(
+        gate: &str,
+        preferences: SessionPreferences,
+        mut react: impl FnMut(&AgentEvent) -> std::result::Result<Option<SessionCommand>, ()>,
+    ) -> Option<(Result<()>, Vec<AgentEvent>)> {
+        let script = AGENT_THAT_NEEDS_LOGIN.replace("GATE_METHOD", gate);
+        let command = fake_agent_command(&script)?;
+        let (command_tx, command_rx) = mpsc::unbounded();
+        let (event_tx, mut event_rx) = mpsc::unbounded();
+        command_tx
+            .unbounded_send(SessionCommand::Prompt("やあ".into()))
+            .expect("send");
+        Some(futures::executor::block_on(async move {
+            let session = run_session(command, preferences, command_rx, event_tx);
+            let collect = async move {
+                let mut command_tx = Some(command_tx);
+                let mut seen = Vec::new();
+                while let Some(event) = event_rx.next().await {
+                    match react(&event) {
+                        Ok(Some(next)) => {
+                            if let Some(command_tx) = &command_tx {
+                                command_tx.unbounded_send(next).expect("send");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => command_tx = None,
+                    }
+                    seen.push(event);
+                }
+                seen
+            };
+            futures::join!(session, collect)
+        }))
+    }
+
+    fn with_login_prompt() -> SessionPreferences {
+        SessionPreferences {
+            login_prompt: true,
+            ..Default::default()
+        }
+    }
+
+    /// 未ログインで `session/new` を断られたら、方式を見せて待つ。送った prompt は捨てて知らせ、
+    /// 断られた方式は理由つきで選び直せて、通ったら開き直す。
+    #[test]
+    fn a_logged_out_agent_offers_its_login_methods_and_opens_after_login() {
+        let mut tried_bad = false;
+        let Some((outcome, events)) =
+            drive_login_agent("session/new", with_login_prompt(), |event| match event {
+                AgentEvent::AuthRequired { detail: None, .. } if !tried_bad => {
+                    tried_bad = true;
+                    Ok(Some(SessionCommand::Authenticate("bad".into())))
+                }
+                AgentEvent::AuthRequired {
+                    detail: Some(_), ..
+                } => Ok(Some(SessionCommand::Authenticate("oauth".into()))),
+                AgentEvent::AuthLoginCompleted => {
+                    Ok(Some(SessionCommand::Prompt("もう一度".into())))
+                }
+                AgentEvent::TurnEnded { .. } => Err(()),
+                _ => Ok(None),
+            })
+        else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        outcome.expect("ログイン後は正常に進む");
+        let choices = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::AuthRequired { choices, .. } => Some(choices.clone()),
+                _ => None,
+            })
+            .expect("方式を見せる");
+        assert_eq!(
+            choices,
+            vec![
+                AuthChoice {
+                    id: "oauth".into(),
+                    name: "Log in with Google".into()
+                },
+                AuthChoice {
+                    id: "bad".into(),
+                    name: "Broken method".into()
+                },
+            ]
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::AuthRequired { detail: Some(detail), .. } if detail == "API key is not set"
+            )),
+            "断られた理由は data.message を出す: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::AuthLoginUrl(url) if url == "https://accounts.example/auth?state=1"
+            )),
+            "標準エラーの URL を拾う: {events:?}"
+        );
+        let position =
+            |wanted: fn(&AgentEvent) -> bool| events.iter().position(wanted).expect("届く");
+        assert!(
+            position(|event| matches!(event, AgentEvent::AuthLoginCompleted))
+                < position(|event| matches!(event, AgentEvent::SessionStarted { .. })),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Failed(_))),
+            "ログイン待ちは失敗として出さない: {events:?}"
+        );
+    }
+
+    /// ログインを待つ呼び手でなければ、従来どおりエラーで戻る（誰も答えないのに待ち続けない）。
+    #[test]
+    fn without_a_login_prompt_auth_required_is_a_plain_failure() {
+        let Some((outcome, events)) =
+            drive_login_agent("session/new", SessionPreferences::default(), |_| Ok(None))
+        else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        outcome.expect_err("失敗で戻る");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::AuthRequired { .. })),
+            "{events:?}"
+        );
+    }
+
+    /// ログインの途中で UI が送信路を捨てたら、ブラウザを待たずに終わる。
+    #[test]
+    fn dropping_the_session_while_waiting_for_login_ends_it() {
+        let Some((outcome, events)) =
+            drive_login_agent("session/new", with_login_prompt(), |event| match event {
+                AgentEvent::AuthRequired { .. } => Err(()),
+                _ => Ok(None),
+            })
+        else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        outcome.expect("やめるのは異常終了ではない");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::SessionStarted { .. })),
+            "{events:?}"
+        );
+    }
+
+    /// 開いたセッションで prompt を断られたら、失敗を出してから方式を見せ、同じセッションでログインする。
+    #[test]
+    fn a_prompt_refused_for_login_offers_the_methods_on_the_open_session() {
+        let Some((outcome, events)) =
+            drive_login_agent("session/prompt", with_login_prompt(), |event| match event {
+                AgentEvent::AuthRequired { .. } => {
+                    Ok(Some(SessionCommand::Authenticate("oauth".into())))
+                }
+                AgentEvent::AuthLoginCompleted => Err(()),
+                _ => Ok(None),
+            })
+        else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        outcome.expect("正常に終わる");
+        let failed = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::Failed(_)))
+            .expect("失敗を出す");
+        let offered = events
+            .iter()
+            .position(|event| matches!(event, AgentEvent::AuthRequired { .. }))
+            .expect("方式を見せる");
+        assert!(failed < offered, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::AuthLoginCompleted)),
+            "{events:?}"
+        );
+    }
+
+    /// 未ログインで `session/load` を断られても会話を捨てない。ログインしてから読み直す。
+    #[test]
+    fn a_load_refused_for_login_is_retried_after_login() {
+        let preferences = SessionPreferences {
+            login_prompt: true,
+            resume: Some("sess-old".into()),
+            ..Default::default()
+        };
+        let Some((outcome, events)) =
+            drive_login_agent("session/load", preferences, |event| match event {
+                AgentEvent::AuthRequired { .. } => {
+                    Ok(Some(SessionCommand::Authenticate("oauth".into())))
+                }
+                AgentEvent::SessionStarted { .. } => Err(()),
+                _ => Ok(None),
+            })
+        else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        outcome.expect("正常に終わる");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::SessionStarted {
+                    session_id,
+                    resumed: true,
+                    ..
+                } if session_id == "sess-old"
+            )),
+            "{events:?}"
         );
     }
 
@@ -5659,6 +7233,7 @@ for line in sys.stdin:
             .expect("send");
         // 表示名（Opus）と value_id（max）の両方で引けること・大文字小文字を無視することを兼ねる。
         let preferences = SessionPreferences {
+            login_prompt: false,
             mode: None,
             model: Some("opus".into()),
             effort: Some("MAX".into()),
@@ -6323,9 +7898,10 @@ for line in sys.stdin:
             .and_then(|k| k.oneshot())
             .unwrap();
         assert!(
-            claude.contains("claude -p")
-                && claude.contains("{prompt}")
+            claude.contains(r#"-p "{prompt}""#)
                 && claude.contains("{excerpt}")
+                && claude.contains("$HOME/.local/bin/claude"),
+            "公式の置き場を PATH より先に見る: {claude}"
         );
         // codex は agent 実行で stdout が汚いため --output-last-message + cat でクリーンに拾う。
         let codex = AgentKind::by_label("Codex")
@@ -6336,7 +7912,7 @@ for line in sys.stdin:
                 && codex.contains("--output-last-message")
                 && codex.contains("{out}")
         );
-        // 旧 Gemini CLI(→Antigravity/agy) は ACP 非対応で agent 一覧から除外済み。utility 対応は claude/codex のみ。
+        // Gemini / Antigravity は組み込みに置かない（AGENTS のコメント参照）。utility 対応は claude/codex のみ。
         // 非対応 agent は None＝タイトルは既定名フォールバック（Claude へ勝手に流さない）。
         assert_eq!(
             AgentKind::by_label("GitHub Copilot").and_then(|k| k.oneshot()),
@@ -6489,6 +8065,9 @@ for line in sys.stdin:
                             eprintln!("[cost] {amount} {currency}")
                         }
                         AgentEvent::RateLimits(limits) => eprintln!("[rate limits] {limits:?}"),
+                        AgentEvent::Connectors(report) => eprintln!("[connectors] {report:?}"),
+                        AgentEvent::ConnectorsReconnecting => eprintln!("[connectors] 起こし直す"),
+                        AgentEvent::ConnectorsUnavailable => eprintln!("[connectors] 繋がらない"),
                         AgentEvent::TurnUsage(tokens) => eprintln!("[turn usage] {tokens:?}"),
                         AgentEvent::Modes { modes, current } => {
                             eprintln!("[modes] current={current} available={modes:?}")
@@ -6538,6 +8117,11 @@ for line in sys.stdin:
                             eprintln!("\n[turn ended: {reason:?}]")
                         }
                         AgentEvent::Failed(error) => eprintln!("[failed] {error}"),
+                        AgentEvent::AuthRequired { choices, detail } => {
+                            eprintln!("[auth required] {choices:?} {detail:?}")
+                        }
+                        AgentEvent::AuthLoginUrl(url) => eprintln!("[login url] {url}"),
+                        AgentEvent::AuthLoginCompleted => eprintln!("[logged in]"),
                         AgentEvent::Notice(message) => eprintln!("[notice] {message}"),
                         AgentEvent::TaskEnvSkipped(names) => {
                             eprintln!("[task.env skipped] {}", names.join(", "))
@@ -7200,9 +8784,9 @@ mod resolve_on_host_tests {
                 .expect("calls lock")
                 .push((script, retry_safe));
             match self.probe {
-                Probe::Unreachable => anyhow::bail!(
-                    "Remote SSH 再接続に失敗: OpenSSH ControlMaster の接続に失敗: exit status: 255"
-                ),
+                Probe::Unreachable => {
+                    anyhow::bail!("Remote SSH 再接続に失敗: OpenSSH の接続に失敗: exit status: 255")
+                }
                 Probe::Missing => Ok(host::CommandOutput {
                     status_code: Some(1),
                     stdout: Vec::new(),

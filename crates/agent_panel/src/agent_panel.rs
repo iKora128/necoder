@@ -25,10 +25,12 @@ use acp_client::{
     PermissionChoice, PermissionDiff, PermissionKind, PlanItem, PlanStatus, SessionCommand,
     SteerOutcome, ToolCallInfo, TurnEnd,
 };
+mod attention;
 mod auto_prompt;
 mod chat;
 mod history;
 mod idle;
+mod link_menu;
 mod recipes;
 mod remote;
 mod search;
@@ -36,6 +38,11 @@ mod seat;
 mod shell;
 pub mod sound;
 pub mod usage;
+
+pub use attention::{thread_state_layers, wants_attention, AttentionCounts, StateEdge};
+
+/// 画面に出ているスレッドを「見た」とするまでの時間（素通りでは未確認を消さない）。
+const VIEW_DWELL: std::time::Duration = std::time::Duration::from_millis(700);
 
 pub use chat::{snippet_around, ChatRow};
 pub use history::fresh_agent_sessions;
@@ -269,7 +276,7 @@ fn previous_user_entry_index(entries: &[Entry], top_item: usize) -> Option<usize
 /// **登録順ではない**のが肝: `list` は可視範囲だけを描く代わりに、可視外のエントリも
 /// 高さを知るために「計測だけ」描く。しかも末尾追従中は下から上へ向かって描くので、
 /// 登録順は画面順と一致しない（2026-09-11 のクラッシュの原因）。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 struct RegionId {
     /// transcript item（= エントリ）の index。
     item: usize,
@@ -472,9 +479,11 @@ struct StyledTextCacheKey {
     content: ContentCacheKey,
     styles_hash: u64,
     styles_len: usize,
-    /// 同じ本文が複数箇所にある場合も TextLayout を共有しないための登録順スロット。
-    /// 1 フレーム内で同じ View が二度描かれないよう、id ではなく登録順を鍵にする。
-    slot: usize,
+    /// 可視範囲や描画順が変わっても本文のレイアウトを再利用する。
+    region: RegionId,
+    /// List は同じリージョンを計測用と描画用に組むことがある。
+    /// 同一フレームで同じ View を二度使わないよう、そのリージョン内だけで数える。
+    occurrence: usize,
 }
 
 /// 本文 hash ごとの独立 View。Entity の Render cache に `StyledText` と shape/wrap 済み layout が
@@ -527,6 +536,8 @@ struct StyledTextEntityCache {
         ),
     >,
     order: VecDeque<StyledTextCacheKey>,
+    /// フレームごとにクリアする。同じ項目の重複計測だけを区別し、他の項目の出入りには依存しない。
+    occurrences: HashMap<RegionId, usize>,
 }
 
 impl StyledTextEntityCache {
@@ -867,6 +878,12 @@ struct PendingPermission {
 /// workspace への通知イベント（トースト・色リンク・statusbar ドット・M12-4/5）。
 #[derive(Debug, Clone)]
 pub enum PanelEvent {
+    /// 人がそのスレッドを見た（画面に出ていて窓が前面）。通知の履歴を既読にし、OS の通知を
+    /// 取り下げる。`cleared` = 未確認の印が消えた（バッジと集計を描き直す）。
+    ThreadViewed {
+        thread_id: SharedString,
+        cleared: bool,
+    },
     HumanSend {
         thread: SharedString,
         text: String,
@@ -1091,8 +1108,8 @@ const PREWARM_DELAY: std::time::Duration = std::time::Duration::from_millis(500)
 
 /// 先張りで立てたまま **1 度も使っていない** セッションを、同時に何本まで抱えるか。
 ///
-/// 実測（2026-09-11・本人環境）: 未送信のセッションは adapter + 子で **約 16MB**（使うと 46MB、
-/// 会話が育つと 244MB）。つまり「見ただけのタブ」が溜まるほど無駄が積む。2 本にしてあるのは、
+/// 実測（2026-11-04・本人環境・`footprint`）: 未送信でも 1 本 **約 390MB**（claude 208 + adapter 65 +
+/// MCP 1 個につき 115）。つまり「見ただけのタブ」が溜まるほど無駄が積む。2 本にしてあるのは、
 /// タブを行き来（A→B→A）しても立て直しが起きない最小の数だから。超えた分は古い順に畳む
 /// （畳んでもピルの選択肢は在庫（[`AgentAdvertisement`]）から出続けるので見た目は変わらない）。
 const MAX_IDLE_PREWARMED_SESSIONS: usize = 2;
@@ -1100,6 +1117,10 @@ const MAX_IDLE_PREWARMED_SESSIONS: usize = 2;
 /// herd サイドバー（状態一覧・M14）の 1 スレッド行。`beacons()` のリッチ版で、エージェント種別と
 /// トークンも返す。**色相は識別（`color`）、状態は `activity`（形と動き）**で見せる（UI-SPEC §1.3/§11）。
 pub struct AgentStatus {
+    /// スレッドの永続 id（通知と同じ鍵）。
+    pub thread_id: SharedString,
+    /// ターンが終わった直後か（完了の瞬間に 1 回だけ光らせる）。
+    pub just_finished: bool,
     pub name: SharedString,
     pub color: Hsla,
     pub activity: ThreadActivity,
@@ -1186,6 +1207,15 @@ fn user_entry_text(prompt: &str, image_paths: &[SharedString]) -> SharedString {
     SharedString::from(format!("{prompt}\n\n▦ {}", names.join(" · ")))
 }
 
+/// 進行中のログイン（ACP の `authenticate`）。
+#[derive(Clone)]
+struct AuthLogin {
+    /// 方式の表示名（エージェントが付けた名前）。
+    method: String,
+    /// エージェントが標準エラーに出したログインの URL。
+    url: Option<String>,
+}
+
 /// 1 スレッド = 1 会話。固有色を持ち、UI 全体へ貫通する。
 struct Thread {
     /// 永続化キー（unix ms + 連番。再起動を跨いで同一・M12-1）。
@@ -1196,6 +1226,10 @@ struct Thread {
     /// 直近ターンが完了して**まだ確認していない**時の終わり方（`Some`＝herdr の Done ラッチ）。
     /// `TurnEnded` で立て、そのスレッドを見た（`switch_thread`）か次のターンを始めた時にクリアする。
     done: Option<TurnEnd>,
+    /// `done` を立てた時刻（完了の瞬間に 1 回だけ光らせる。復元した印は `None`）。
+    done_at: Option<std::time::Instant>,
+    /// DB に書いてある `done`（変わった時だけ書く）。
+    persisted_unseen: Option<TurnEnd>,
     /// このターンの開始時刻（経過秒の表示に使う。`None`＝未実行）。
     turn_started_at: Option<std::time::Instant>,
     /// スレッドの開始時刻（unix ms・再起動を跨いで DB の created_at と往復する・M14）。
@@ -1306,6 +1340,15 @@ struct Thread {
     /// resume に失敗して「session has ended」が返ったら [`acp_client::is_session_ended`] で送信路を捨てる。
     /// 永続化しない（プロセスの状態であって会話ではない）。
     auth_required: bool,
+    /// ACP でログインできる方式（[`acp_client::AgentEvent::AuthRequired`]）。空 = 案内だけのカード。
+    auth_choices: Vec<acp_client::AuthChoice>,
+    /// 進行中のログイン（方式の名前と、エージェントが出した URL）。メモリだけで保存しない。
+    auth_login: Option<AuthLogin>,
+    /// 前のログインが通らなかった理由。メモリだけで保存しない。
+    auth_detail: Option<String>,
+    /// ログインで断られた発話がある（通ったら送り直す）。先張りや復元のセッションが断られただけなら
+    /// 立たない＝返事済みの古い発話を勝手に送り直さない。
+    auth_resend: bool,
     /// Chat モードのスレッドだけが持つ状態（フォルダ・書き込み許可・ピン）。`docs/CHAT.md`。
     chat: Option<chat::ChatThreadState>,
     /// いまのセッションを畳んでも会話を引き継げるか（エージェントが `loadSession` を広告）。
@@ -1383,6 +1426,8 @@ impl Thread {
             color: thread_color(index),
             running: false,
             done: None,
+            done_at: None,
+            persisted_unseen: None,
             turn_started_at: None,
             created_at_ms: now_unix_ms(),
             last_input_at_ms: None,
@@ -1427,6 +1472,10 @@ impl Thread {
             session_serial: 0,
             session_used: false,
             auth_required: false,
+            auth_choices: Vec::new(),
+            auth_login: None,
+            auth_detail: None,
+            auth_resend: false,
             chat: None,
             session_resumable: false,
             last_active_at_ms: 0,
@@ -2417,6 +2466,8 @@ pub struct AgentPanel {
     renaming: Option<(usize, Entity<EditorView>)>,
     /// transcript のスクロール（M13 UX: ホイールで遡れる。ストリーミング中は底に居る時だけ追従）。
     transcript_list: ListState,
+    /// 設定から反映した（送信メッセージ, AI の返答本文）の文字サイズ。
+    transcript_font_sizes: (f32, f32),
     /// 直近にレイアウトされたビューポート先頭の項目 index（[`Self::transcript_top_item`]）。
     transcript_top_item_seen: Cell<usize>,
     /// transcript 専用フォーカス。出力をドラッグした後の ⌘A / ⌘C を composer の選択状態から
@@ -2462,6 +2513,8 @@ pub struct AgentPanel {
     open_menu: Option<Selector>,
     /// スレッドタブ（一覧の行）の右クリックメニュー（O15。None = 閉）。
     thread_menu: Option<history::ThreadMenu>,
+    /// transcript のリンクの右クリックメニュー（None = 閉）。
+    link_menu: Option<link_menu::LinkMenu>,
     /// Add context の候補（プロジェクトのファイル相対パス。workspace が渡す）と開閉。
     context_files: Vec<SharedString>,
     context_menu_open: bool,
@@ -2483,6 +2536,10 @@ pub struct AgentPanel {
     celebrating: bool,
     celebrate_gen: u32,
     /// 最後に親パネルが View tree へ描画された時刻。非表示 TaskSpace の本文・1Hz時計を止める。
+    /// いま「見た」扱いのスレッド id（画面の外へ出たら消える）。
+    viewed_thread: Option<String>,
+    /// 「見た」にするのを待っているスレッド id。
+    view_pending: Option<String>,
     last_rendered_at: Option<std::time::Instant>,
     /// 経過秒・承認待ち段階だけを更新する1Hz時計。マスコット/本文の高頻度時計とは独立。
     second_ticker: bool,
@@ -2526,12 +2583,17 @@ pub struct AgentPanel {
     prewarm_gen: u32,
     /// この宛先で先張りを試したスレッド id。失敗しても連打しない（1 スレッド 1 回）。
     prewarmed: std::collections::HashSet<String>,
+    /// 入力を始めたので起こし直したスレッド（[`Self::wake_agent_for_typing`]）。止めるたびに外す。
+    typing_woken: std::collections::HashSet<String>,
     /// 先張りで立てたセッションを持つスレッド id（古い順）。[`MAX_IDLE_PREWARMED_SESSIONS`] を
     /// 超えたら、まだ使われていない古い物から畳む。
     prewarm_order: Vec<String>,
     /// このパネルで先張りしてよいか。Fleet の Task セルは **false** — 画面に N 枚並べただけで
     /// エージェントのプロセスが N 本立つのを避ける（あちらは送信で立てる）。
     prewarm_allowed: bool,
+    /// このパネルを人が見ているか（Workspace が [`Self::set_on_screen`] で配る）。パネルは
+    /// プロジェクトごとに 1 枚あるので、見ていないパネルまで先張りするとレールの数だけ立つ。
+    prewarm_on_screen: bool,
     /// Chat モードのパネルか（`chat.rs`）。スレッドは全部チャットで、cwd はチャットごとのフォルダ。
     chat_mode: bool,
     /// チャットの一覧（開いていないチャットは DB の行だけ）。変化の節目で作り直す。
@@ -2676,6 +2738,11 @@ impl AgentPanel {
             panel.refresh_mention_state(cx)
         })
         .detach();
+        // Chat: 止めておいたエージェントを、打ち始めた時点で起こし直す（送る頃には揃っている）。
+        cx.observe(&composer, |panel, _composer, cx| {
+            panel.wake_agent_for_typing(cx)
+        })
+        .detach();
         // 画像の貼り付け（スクリーンショット）→ 添付にして、次の 1 通に image ブロックで添える。
         cx.subscribe(
             &composer,
@@ -2687,7 +2754,19 @@ impl AgentPanel {
         .detach();
         // 設定変更（UI トグル / 手編集 / CLI / MCP のどれでも）に追従して composer へ反映。
         cx.observe_global::<settings::SettingsGlobal>(|panel, cx| {
-            let submit_on_enter = settings::get(cx).submit_on_enter;
+            let settings = settings::get(cx);
+            let font_sizes = settings.agent_font_sizes();
+            if panel.transcript_font_sizes != font_sizes {
+                panel.transcript_font_sizes = font_sizes;
+                // 文字の折り返しと各項目の高さを測り直す。会話本文と選択は保持する。
+                *panel.styled_text_cache.borrow_mut() = StyledTextEntityCache::default();
+                panel.transcript_regions.borrow_mut().clear();
+                panel
+                    .transcript_list
+                    .remeasure_items(0..panel.transcript_list.item_count());
+                cx.notify();
+            }
+            let submit_on_enter = settings.submit_on_enter;
             if submit_on_enter != panel.submit_on_enter {
                 panel.submit_on_enter = submit_on_enter;
                 panel.composer.update(cx, |composer, cx| {
@@ -2697,6 +2776,9 @@ impl AgentPanel {
             }
             // 接続・認証の環境を替えたら、まだ使っていない先張りを今の設定で張り直す（issue #38 H3）。
             panel.retire_stale_prewarms(cx);
+            // エージェントをオンにした・入れた直後も、見ているタブを先に繋いでピルの一覧を出す。もう
+            // 繋がっている・試行済みなら対象にならないので、関係ない設定の変更では何も起きない。
+            panel.schedule_prewarm(cx);
         })
         .detach();
         // 開発用: NECODER_AGENT_START_PROBE=<エージェントの名前> で、いまのスレッドをそのエージェントにして
@@ -2718,6 +2800,35 @@ impl AgentPanel {
                             .update(cx, |panel, cx| panel.debug_start_session(agent.trim(), cx));
                         if let Err(error) = started {
                             eprintln!("NECODER_AGENT_START_PROBE: パネルが無い: {error:#}");
+                        }
+                    })
+                    .detach();
+                }
+            }
+        }
+        // 開発用: NECODER_AGENT_SELECT_PROBE=<エージェントの名前> で、下のエージェントのピルで選んだのと
+        // 同じ道（`select_option`）でいまのスレッドのエージェントを替え、モデルのメニューを開いておく。
+        // **送信はしない**。選んだ直後の先張りでモデルの一覧が埋まるかを offscreen の撮影で確かめる。
+        #[cfg(debug_assertions)]
+        {
+            static SELECT_PROBE_CLAIMED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if let Ok(agent) = std::env::var("NECODER_AGENT_SELECT_PROBE") {
+                if !agent.trim().is_empty()
+                    && !SELECT_PROBE_CLAIMED.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    cx.spawn(async move |panel, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(800))
+                            .await;
+                        let selected = panel.update(cx, |panel, cx| {
+                            let agent = SharedString::from(agent.trim().to_string());
+                            panel.select_option(Selector::Agent, agent, cx);
+                            panel.open_menu = Some(Selector::Model);
+                            cx.notify();
+                        });
+                        if let Err(error) = selected {
+                            eprintln!("NECODER_AGENT_SELECT_PROBE: パネルが無い: {error:#}");
                         }
                     })
                     .detach();
@@ -2998,6 +3109,7 @@ PYEOF"#;
             live_rendered_at: None,
             renaming: None,
             transcript_list,
+            transcript_font_sizes: settings::get(cx).agent_font_sizes(),
             transcript_top_item_seen: Cell::new(0),
             transcript_focus: cx.focus_handle(),
             tabs_scroll: ScrollHandle::new(),
@@ -3019,6 +3131,7 @@ PYEOF"#;
             pressed_link: None,
             open_menu: None,
             thread_menu: None,
+            link_menu: None,
             context_files: Vec::new(),
             context_menu_open: false,
             context_query: String::new(),
@@ -3028,6 +3141,8 @@ PYEOF"#;
             token_ticker: false,
             celebrating: false,
             celebrate_gen: 0,
+            viewed_thread: None,
+            view_pending: None,
             last_rendered_at: None,
             second_ticker: false,
             expanded_thoughts: std::collections::HashSet::new(),
@@ -3047,8 +3162,10 @@ PYEOF"#;
             remote_connection_noted: std::collections::HashSet::new(),
             prewarm_gen: 0,
             prewarmed: std::collections::HashSet::new(),
+            typing_woken: std::collections::HashSet::new(),
             prewarm_order: Vec::new(),
             prewarm_allowed: true,
+            prewarm_on_screen: true,
             chat_mode: false,
             chat_rows: Vec::new(),
             chat_search: String::new(),
@@ -3218,12 +3335,14 @@ PYEOF"#;
             // 人が付けた名前の印（エージェントの会話名で上書きしない・O2）。
             let custom_names = storage.load_custom_named_threads().unwrap_or_default();
             let muted = muted_thread_ids(&storage);
+            let unseen = unseen_thread_marks(&storage);
             for thread in &mut threads {
                 if let Some((_, session_id)) = sessions.iter().find(|(id, _)| *id == thread.id) {
                     thread.acp_session_id = Some(session_id.clone());
                 }
                 thread.name_is_custom = custom_names.contains(&thread.id);
                 thread.muted = muted.contains(&thread.id);
+                restore_unseen_mark(thread, &unseen);
             }
             self.threads = threads;
             self.active = 0;
@@ -3634,6 +3753,9 @@ PYEOF"#;
             .iter()
             .map(|thread| {
                 let activity = thread.activity();
+                let just_finished = thread
+                    .done_at
+                    .is_some_and(|at| at.elapsed() < attention::FINISH_FLASH);
                 // Working 中はライブ素材を合成（保存しない）。それ以外は遷移時に確定した digest。
                 let digest = match activity {
                     ThreadActivity::Working => {
@@ -3643,6 +3765,8 @@ PYEOF"#;
                 };
                 let (plan_done, plan_total) = thread.plan_progress();
                 AgentStatus {
+                    thread_id: SharedString::from(thread.id.clone()),
+                    just_finished,
                     name: thread.name.clone(),
                     color: thread.color,
                     activity,
@@ -3747,6 +3871,7 @@ PYEOF"#;
         cx: &mut Context<Self>,
     ) {
         let mut grants_changed = false;
+        let mut always_allowed_connector_tool = None;
         if let Some(thread) = self.threads.get_mut(thread_index) {
             if let Some(pending) = thread.pending_permission.take() {
                 let mut answer = option_index;
@@ -3756,7 +3881,18 @@ PYEOF"#;
                     .options
                     .get(option_index)
                     .is_some_and(|option| option.kind == PermissionKind::AllowAlways);
-                if chose_always && thread.chat.is_some() {
+                // コネクタの道具の「常に許可」は設定へ覚える。エージェントには今回だけの許可で返す
+                // （裁定は necoder が持ち続ける。設定で戻せるようにするため）。
+                let connector_tool = settings_core::parse_connector_tool(&pending.title)
+                    .map(|(key, tool)| (key.to_string(), tool.to_string()));
+                if chose_always && connector_tool.is_some() {
+                    always_allowed_connector_tool = connector_tool;
+                    answer = pending
+                        .options
+                        .iter()
+                        .position(|option| option.kind == PermissionKind::Allow)
+                        .unwrap_or(option_index);
+                } else if chose_always && thread.chat.is_some() {
                     if let Some(chat) = thread.chat.as_mut() {
                         for path in &pending.chat_grantable {
                             if !chat.write_grants.contains(path) {
@@ -3772,6 +3908,17 @@ PYEOF"#;
                         .unwrap_or(option_index);
                 }
                 pending.respond.unbounded_send(answer).ok();
+            }
+        }
+        if let Some((key, tool)) = always_allowed_connector_tool {
+            let saved = settings::set_connector_tool_level(
+                cx,
+                &key,
+                tool,
+                settings_core::ConnectorToolLevel::Allow,
+            );
+            if let Err(error) = saved {
+                eprintln!("コネクタの権限を保存できません: {error:#}");
             }
         }
         if grants_changed {
@@ -3928,16 +4075,131 @@ PYEOF"#;
     /// Done ラッチを**明示確認**で落とす（Done→Idle の確認済み遷移・P3。herdr の done/idle 区別）。
     /// スレッドを開かなくても管制のキューから「確認」で消せる。
     pub fn mark_done_seen(&mut self, thread_index: usize, cx: &mut Context<Self>) {
-        if let Some(thread) = self.threads.get_mut(thread_index) {
-            thread.done = None;
+        self.mark_thread_viewed(thread_index, cx);
+    }
+
+    /// 人がそのスレッドを見た: 未確認の印を消し、workspace へ知らせる（通知を既読にする）。
+    /// あなた待ちは答えるまで残る（`activity()` が承認・質問を先に見る）。
+    pub fn mark_thread_viewed(&mut self, thread_index: usize, cx: &mut Context<Self>) {
+        let is_active = thread_index == self.active;
+        let Some(thread) = self.threads.get_mut(thread_index) else {
+            return;
+        };
+        let cleared = thread.done.take().is_some();
+        thread.done_at = None;
+        let thread_id = SharedString::from(thread.id.clone());
+        if is_active {
+            self.viewed_thread = Some(thread_id.to_string());
         }
-        self.sync_running_registry(cx);
-        cx.notify();
+        if cleared {
+            self.persist_unseen_changes();
+            self.sync_running_registry(cx);
+            cx.notify();
+        }
+        cx.emit(PanelEvent::ThreadViewed { thread_id, cleared });
+    }
+
+    /// id で指定して「見た」にする（通知の履歴の行を既読にした時）。閉じたスレッドなら何もしない。
+    pub fn mark_thread_viewed_by_id(&mut self, thread_id: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self.thread_index_by_id(thread_id) {
+            self.mark_thread_viewed(index, cx);
+        }
+    }
+
+    /// このパネルの未確認をすべて消す（通知の履歴の「すべて既読」）。あなた待ちは答えるまで残る。
+    pub fn mark_all_done_seen(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.threads.len() {
+            if self.threads[index].done.is_some() {
+                self.mark_thread_viewed(index, cx);
+            }
+        }
+    }
+
+    /// 変わった未確認の印を DB へ書く（再起動を越えて残す）。読めなくても動作は止めない。
+    fn persist_unseen_changes(&mut self) {
+        let Some(storage) = self.storage.clone() else {
+            return;
+        };
+        for thread in &mut self.threads {
+            if thread.persisted_unseen == thread.done {
+                continue;
+            }
+            thread.persisted_unseen = thread.done;
+            let interrupted = thread.done.map(|reason| reason == TurnEnd::Interrupted);
+            if let Err(error) = storage.set_thread_unseen(&thread.id, interrupted) {
+                eprintln!("未確認の印を保存できない（再起動で消えます）: {error:#}");
+            }
+        }
+    }
+
+    /// 描画のたびに呼ぶ: 画面に出ているスレッドを、少し留まったら「見た」にする。
+    /// 素通りでは消さない（⌃Tab で通り過ぎただけのタブは未確認のまま）。`was_visible` が偽なら
+    /// 画面の外から戻ってきたので、同じスレッドでも見直したものとして数える。
+    fn note_thread_on_screen(&mut self, was_visible: bool, cx: &mut Context<Self>) {
+        if !was_visible || !self.window_active {
+            self.viewed_thread = None;
+        }
+        if !self.window_active {
+            return;
+        }
+        let Some(thread) = self.threads.get(self.active) else {
+            return;
+        };
+        let already_viewed = self.viewed_thread.as_deref() == Some(thread.id.as_str());
+        if (already_viewed && thread.done.is_none())
+            || self.view_pending.as_deref() == Some(thread.id.as_str())
+        {
+            return;
+        }
+        let thread_id = thread.id.clone();
+        self.view_pending = Some(thread_id.clone());
+        cx.spawn(async move |panel, cx| {
+            cx.background_executor().timer(VIEW_DWELL).await;
+            let _ = panel.update(cx, |panel, cx| {
+                if panel.view_pending.as_deref() == Some(thread_id.as_str()) {
+                    panel.view_pending = None;
+                }
+                let on_screen = panel.is_visibly_active()
+                    && panel
+                        .threads
+                        .get(panel.active)
+                        .is_some_and(|thread| thread.id == thread_id);
+                if on_screen {
+                    panel.mark_thread_viewed(panel.active, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// そのスレッドを今見ているか（今届いた通知を既読で積むかの判定）。
+    pub fn is_thread_on_screen(&self, thread_id: &str) -> bool {
+        self.is_visibly_active()
+            && self
+                .threads
+                .get(self.active)
+                .is_some_and(|thread| thread.id == thread_id)
+    }
+
+    /// このパネルの全スレッドの件数（確認待ちの印と集計の素）。
+    pub fn attention_counts(&self) -> AttentionCounts {
+        let mut counts = AttentionCounts::default();
+        for thread in &self.threads {
+            counts.add_activity(thread.activity());
+        }
+        counts
     }
 
     /// herd 行 / ⌘O から特定スレッドをアクティブにする（M14 focus-follows の入口）。index は
     /// `statuses()`/`beacons()` の並び（＝タブ順）に一致する。範囲外・現在アクティブは no-op。
     pub fn focus_thread(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.switch_thread(index, cx);
+        // 狙って開いた＝見た（⌃Tab の素通りと違って留まるのを待たない）。
+        self.mark_thread_viewed(index, cx);
+    }
+
+    /// 表示するスレッドを替える。`focus_thread` と違って「見た」にしない（素通りで未確認を消さない）。
+    pub fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.switch_thread(index, cx);
     }
 
@@ -4005,7 +4267,13 @@ PYEOF"#;
         // 計算より前に混ぜるので、検索語が変われば作り直される。
         let mut base_highlights = base_highlights;
         base_highlights.extend(self.transcript_search_highlights(id.item, text.as_ref()));
-        let slot = self.transcript_regions.borrow().len();
+        let occurrence = {
+            let mut cache = self.styled_text_cache.borrow_mut();
+            let next = cache.occurrences.entry(id).or_default();
+            let occurrence = *next;
+            *next += 1;
+            occurrence
+        };
         let selection = self.region_selection(id, text.len()).map(|range| {
             (
                 range,
@@ -4021,7 +4289,8 @@ PYEOF"#;
             content: content_cache_key(text.as_ref()),
             styles_hash: style_hasher.finish(),
             styles_len: base_highlights.len(),
-            slot,
+            region: id,
+            occurrence,
         };
         let cached = {
             let cache = self.styled_text_cache.borrow();
@@ -4670,7 +4939,7 @@ PYEOF"#;
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" {
             // スレッドのメニューが開いていれば、まずそれを閉じる（ターンは止めない）。
-            if self.close_thread_menu(cx) {
+            if self.close_thread_menu(cx) || self.close_link_menu(cx) {
                 cx.stop_propagation();
                 return;
             }
@@ -4731,25 +5000,81 @@ PYEOF"#;
     /// [`Self::send_prompt_text`] の遅延起動が新プロセスを立てる（この時は文脈は新規）。
     /// 添付コンテキストは送信時に付け直されるので、透過 prompt ではなく表示用の指示文を送る。
     /// 指示が無ければカードを閉じるだけ。
+    ///
+    /// ACP でログインするエージェント（方式の広告あり）は、外でログインや環境変数を直してから押す想定で、
+    /// **プロセスを立て直す**（ログイン待ちのプロセスへ送っても prompt は捨てられ、環境変数も読み直せない）。
+    /// 会話は `session/load` で引き継ぐ。
     fn reconnect_after_auth(&mut self, cx: &mut Context<Self>) {
-        let last_prompt = self.threads.get(self.active).and_then(|thread| {
-            thread.entries.iter().rev().find_map(|entry| match entry {
-                Entry::User(text) => Some(text.to_string()),
-                _ => None,
-            })
-        });
-        self.dismiss_auth_card(cx);
-        if let Some(prompt) = last_prompt {
-            self.send_prompt_text(prompt, cx);
+        let active = self.active;
+        if let Some(thread) = self
+            .threads
+            .get_mut(active)
+            .filter(|thread| !thread.auth_choices.is_empty())
+        {
+            thread.command_tx = None;
+            thread.session_serial = 0;
         }
+        self.dismiss_auth_card(cx);
+        self.resend_last_prompt_at(active, cx);
     }
 
     /// 「再ログインが必要」カードを閉じる（セッションはそのまま＝次の送信が再接続になる）。
+    /// ログインの途中なら**やめる**: 送信路を捨ててプロセスごと止める（ブラウザを待ち続けない）。
     fn dismiss_auth_card(&mut self, cx: &mut Context<Self>) {
         if let Some(thread) = self.threads.get_mut(self.active) {
             thread.auth_required = false;
+            thread.auth_detail = None;
+            thread.auth_resend = false;
+            if thread.auth_login.take().is_some() {
+                thread.command_tx = None;
+                thread.session_serial = 0;
+            }
         }
         cx.notify();
+    }
+
+    /// カードの方式のボタン: そのセッションでログインを始める。セッションが無ければ立て直す
+    /// （開いたら同じ方式の一覧がまた届く）。
+    fn start_auth_login(&mut self, choice: acp_client::AuthChoice, cx: &mut Context<Self>) {
+        let active = self.active;
+        let sent = self.threads.get_mut(active).is_some_and(|thread| {
+            let sent = thread.command_tx.as_ref().is_some_and(|command_tx| {
+                command_tx
+                    .unbounded_send(SessionCommand::Authenticate(choice.id.clone()))
+                    .is_ok()
+            });
+            if sent {
+                thread.auth_detail = None;
+                thread.auth_login = Some(AuthLogin {
+                    method: choice.name.clone(),
+                    url: None,
+                });
+            }
+            sent
+        });
+        if sent {
+            cx.notify();
+        } else {
+            self.reconnect_after_auth(cx);
+        }
+    }
+
+    /// 最後の発話をそのスレッドへ送り直す。返事が付いていない発話（セッションが開けなかった）は
+    /// transcript から外して 1 件に保つ。発話が無ければ何もしない。
+    fn resend_last_prompt_at(&mut self, thread_index: usize, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.get_mut(thread_index) else {
+            return;
+        };
+        let last_prompt = thread.entries.iter().rev().find_map(|entry| match entry {
+            Entry::User(text) => Some(text.to_string()),
+            _ => None,
+        });
+        if matches!(thread.entries.last(), Some(Entry::User(_))) {
+            thread.entries.pop();
+        }
+        if let Some(prompt) = last_prompt {
+            self.send_prompt_entry(thread_index, prompt, None, cx);
+        }
     }
 
     /// このパネルで走っている全スレッドを中断する（編隊セルの「エージェントを止める」・2026-07-27）。
@@ -4788,6 +5113,8 @@ PYEOF"#;
         }
         thread.command_tx = None;
         thread.session_lost = true;
+        // 待っていたログインはプロセスごと終わった（方式は選び直せる）。
+        thread.auth_login = None;
         // 「再開中…」の一言はもう当たらない（切れた印とカードが代わりに出る）。
         thread.session_note = None;
         thread.requeue_pending_steer();
@@ -4884,7 +5211,8 @@ PYEOF"#;
             cx.background_executor().timer(PREWARM_DELAY).await;
             panel
                 .update(cx, |panel, cx| {
-                    if panel.prewarm_gen == generation {
+                    // 待っている間に別のプロジェクトへ移ったら立てない。
+                    if panel.prewarm_gen == generation && panel.prewarm_on_screen {
                         panel.prewarm_thread(&thread_id, cx);
                     }
                 })
@@ -4893,10 +5221,31 @@ PYEOF"#;
         .detach();
     }
 
+    /// このパネルを人が見ているか（先張りしてよいパネルか）。
+    pub fn is_on_screen(&self) -> bool {
+        self.prewarm_on_screen
+    }
+
+    /// このパネルを人が見ているかを受け取る。見え始めたら、そこで初めて先張りを予約する。
+    /// 立っているセッションは止めない（戻ってすぐ使えるように。回収は idle の弁に任せる）。
+    pub fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
+        if self.prewarm_on_screen == on_screen {
+            return;
+        }
+        self.prewarm_on_screen = on_screen;
+        if on_screen {
+            self.schedule_prewarm(cx);
+        }
+    }
+
     /// 先張りの対象（アクティブスレッドの id）。対象が無ければ `None`:
-    /// Fleet の Task セル / 宛先未定 / 設定で off / もう繋がっている / この宛先で試行済み。
+    /// Fleet の Task セル / 見ていないパネル / 宛先未定 / 設定で off / もう繋がっている / この宛先で試行済み。
     fn prewarm_target(&self, cx: &App) -> Option<String> {
-        if !self.prewarm_allowed || self.dest_cwd.is_none() || !settings::get(cx).agent_prewarm {
+        if !self.prewarm_allowed
+            || !self.prewarm_on_screen
+            || self.dest_cwd.is_none()
+            || !settings::get(cx).agent_prewarm
+        {
             return None;
         }
         let thread = self.threads.get(self.active)?;
@@ -4908,7 +5257,11 @@ PYEOF"#;
 
     /// 予約された先張りを実行する。**静かに**失敗するのが規律 — ユーザーは何も頼んでいないので、
     /// エージェント未導入や起動失敗を transcript のエラーにしない（送信すれば同じ経路で必ず出る）。
-    /// 1 スレッド 1 回だけ試す（失敗しても連打しない・落ちたら composer 直上の「再開」が担当）。
+    /// 立ったセッションは 1 スレッド 1 回だけ（立った後に落ちても連打しない・composer 直上の「再開」が担当）。
+    /// **起こす前に断られた**（使わないにしている・導入されていない等）時は試行の印を残さない — 印が残ると、
+    /// 設定でオンにした・入れた後もこのタブは張り直されず、最初に送るまでピル（モデル等）が空のまま
+    /// （2026-10-21・更新でエージェントが全部オフに戻り、オンにし直しても一覧が出なかった）。断りは PATH の
+    /// 探索までで返る同期の失敗なので、次の契機（設定の変更・タブの切替）で試し直しても重くない。
     fn prewarm_thread(&mut self, thread_id: &str, cx: &mut Context<Self>) {
         let Some(index) = self.thread_index_by_id(thread_id) else {
             return; // 予約から実行までの間に閉じられた
@@ -4932,7 +5285,9 @@ PYEOF"#;
             return;
         }
         let Ok((command_tx, serial, usage_key)) = self.start_session(index, cwd, cx) else {
-            return; // エージェントが導入されていない。ここでは黙る
+            // 使わないにしている・導入されていない。ここでは黙り、オンにした後に張り直せるよう印を外す。
+            self.prewarmed.remove(thread_id);
+            return;
         };
         if let Some(thread) = self.threads.get_mut(index) {
             thread.command_tx = Some(command_tx);
@@ -5052,6 +5407,7 @@ PYEOF"#;
             thread.pending_permission = None;
             thread.command_tx = None; // 死んだ送信路は捨てる（次の prompt で再起動）
             thread.done = Some(TurnEnd::Interrupted);
+            thread.done_at = Some(std::time::Instant::now());
             thread.digest = digest_tail(message).or(thread.digest.take());
             thread
                 .entries
@@ -5146,9 +5502,6 @@ PYEOF"#;
         self.save_active_draft(cx);
         self.renaming = None; // 別タブへ切替えたら編集中の改名は破棄する
         self.active = index;
-        if let Some(thread) = self.threads.get_mut(index) {
-            thread.done = None; // 見た＝herdr の Done ラッチ（完了・未確認）を解除
-        }
         self.reset_transcript_list(true); // 切替先は最新（末尾）を見せる
         self.refresh_transcript_search(cx); // 別の会話を開いた＝一致も数え直す
         let color = self.active_color();
@@ -5157,8 +5510,7 @@ PYEOF"#;
             composer.set_plain_text(&draft, cx);
             composer.set_accent(color, cx);
         });
-        self.sync_running_registry(cx); // Done 解除をロールアップ（フッター/レール/⌘O）へ反映
-                                        // 切替先が idle で送信待ちを持っていれば流す（裏で完了したスレッドのキューをここで消化）。
+        // 切替先が idle で送信待ちを持っていれば流す（裏で完了したスレッドのキューをここで消化）。
         self.flush_queued_prompt(cx);
         // 見ているタブのセッションを先に張る（ピルを空で放置しない）。
         self.schedule_prewarm(cx);
@@ -6214,7 +6566,11 @@ PYEOF"#;
         cx: &App,
     ) -> Vec<SelectorChoice> {
         if selector == Selector::Agent {
-            return agent_choices(thread.agent.clone(), cx);
+            let mut choices = agent_choices(thread.agent.clone(), cx);
+            if thread.chat.is_some() {
+                choices.retain(|choice| matches!(choice.value.as_ref(), "Claude Code" | "Codex"));
+            }
+            return choices;
         }
         // このスレッドのセッションが開いていれば**そのセッションの広告**が正。まだなら同じ agent の
         // 在庫（別タブ・先張りで受け取った物）で代替する。どちらも無ければ空＝ピルは押せない。
@@ -6381,7 +6737,10 @@ PYEOF"#;
             cx.notify();
             return;
         }
-        if selector == Selector::Agent && self.agent_selector_locked() {
+        if selector == Selector::Agent
+            && (self.agent_selector_locked()
+                || (self.chat_mode && !matches!(value.as_ref(), "Claude Code" | "Codex")))
+        {
             self.open_menu = None;
             cx.notify();
             return;
@@ -6395,7 +6754,37 @@ PYEOF"#;
             .get(self.active)
             .and_then(|thread| settings::agent_by_label(cx, thread.agent.as_ref()))
             .map(|agent| agent.id().to_string());
-        if let (Some(agent_id), Some(config_id)) = (active_agent_id, selector.config_id()) {
+        // Chat の権限モードは Chat の記憶へ（エディタの「聞かずに進める」と混ぜない）。
+        let chat_mode_choice = selector == Selector::Mode
+            && self
+                .threads
+                .get(self.active)
+                .is_some_and(|thread| thread.chat.is_some());
+        if chat_mode_choice {
+            let mut modes = settings::get(cx).chat.permission_modes;
+            if let Some(agent_id) = &active_agent_id {
+                modes.insert(agent_id.clone(), value.to_string());
+            }
+            let result = settings::set_nested_user_value(
+                cx,
+                "chat",
+                "permission_modes",
+                serde_json::json!(modes),
+            );
+            self.report_settings_save(result, cx);
+            // 旧設定を Claude 用に保つ（既存ユーザーの移行）。
+            let result = if active_agent_id.as_deref() == Some("claude") {
+                settings::set_nested_user_value(
+                    cx,
+                    "chat",
+                    "permission_mode",
+                    serde_json::json!(value.to_string()),
+                )
+            } else {
+                Ok(())
+            };
+            self.report_settings_save(result, cx);
+        } else if let (Some(agent_id), Some(config_id)) = (active_agent_id, selector.config_id()) {
             let result = settings::set_agent_config_default(cx, &agent_id, config_id, &value);
             self.report_settings_save(result, cx);
         }
@@ -6408,10 +6797,16 @@ PYEOF"#;
                     // 切り替え先 agent の sticky（モデル/思考量/モード）で開き直す。無ければ vendor
                     // フォールバック — Claude の sticky を Codex へ持ち込むとメニューが Claude 一色になる。
                     apply_agent_sticky(thread, cx);
+                    if thread.chat.is_some() {
+                        thread.permission_mode = chat::chat_start_mode(&value, cx);
+                    }
                     // 先張り済みのセッションは**前の agent のプロセス**。送信路を捨てると
                     // `run_session` が抜けてプロセスも落ちる。広告とセッション id も前の agent の
                     // 物なので一緒に捨て、下で新しい agent に張り直す。
                     thread.command_tx = None;
+                    // 通し番号も外す: 前のプロセスが落ちるまでに送ってくる知らせ（広告・開始）を捨て、
+                    // 終わった時に切断のバナーも出さない（意図して替えた）。
+                    thread.session_serial = 0;
                     thread.acp_session_id = None;
                     thread.available_modes.clear();
                     thread.configs.clear();
@@ -6462,6 +6857,16 @@ PYEOF"#;
             }
         }
         if let Some(thread_id) = agent_changed {
+            if self.chat_mode {
+                let result = settings::set_nested_user_value(
+                    cx,
+                    "chat",
+                    "agent",
+                    serde_json::json!(value.to_string()),
+                );
+                self.report_settings_save(result, cx);
+                self.persist_thread(self.active);
+            }
             // 前の agent の試行履歴は無効。新しい agent で先に繋いで、ピルの一覧を入れ替える。
             self.prewarmed.remove(&thread_id);
             self.schedule_prewarm(cx);
@@ -7227,14 +7632,19 @@ PYEOF"#;
     fn refresh_mention_state(&mut self, cx: &mut Context<Self>) {
         let word = {
             let composer = self.composer.read(cx);
-            let before = composer.text_before_caret(usize::MAX);
-            // 点滅の notify でも呼ばれるので、`@` が無ければ本文全体は写さない。
-            if before.contains(['@', '＠']) {
-                let text = composer.plain_text();
-                mention_query_at(&before, text.get(before.len()..).unwrap_or_default())
-            } else {
-                None
-            }
+            // @語は改行をまたがない。長い下書きでも現在行だけを読み、
+            // 打鍵・キャレット点滅のたびに先頭からの全文を複製しない。
+            let buffer = composer.buffer();
+            let head = buffer
+                .selections()
+                .first()
+                .map_or(0, |selection| selection.head);
+            let snapshot = buffer.snapshot();
+            let point = snapshot.byte_to_point(head);
+            let line = snapshot.line_text(point.row);
+            let column = point.column.min(line.len());
+            mention_query_at(&line[..column], &line[column..])
+                .map(|(start, query)| (head - point.column + start, query))
         };
         if word == self.mention.word {
             return;
@@ -7551,6 +7961,11 @@ PYEOF"#;
                         thread.usage_key = Some(usage_key);
                         thread.session_lost = false;
                         thread.session_seated = thread.seat.is_some();
+                        // ログインの方式はエージェントごと（替えたら前の物を見せない・開けば届き直す）。
+                        thread.auth_choices.clear();
+                        thread.auth_login = None;
+                        thread.auth_detail = None;
+                        thread.auth_resend = false;
                     }
                 }
                 Err(message) => {
@@ -7612,6 +8027,18 @@ PYEOF"#;
         self.dest_cwd.clone()
     }
 
+    /// 起動の直前に作業ディレクトリを用意する。Chat のフォルダは、エージェントが止まった時に空なら
+    /// 片付けている（`tidy_chat_dir`）ので、**同じパスで**作り直す。送信の道は `ensure_chat_dir` で
+    /// 作り直していたが、入力を始めた時の起こし直し・先張り・再開の道は素通りで、無いフォルダを cwd に
+    /// spawn して ENOENT になり「node が無い」と見える失敗になっていた（2026-11-12）。
+    pub(crate) fn prepare_session_cwd(&self, cwd: &Path) -> Result<(), String> {
+        if !self.chat_mode {
+            return Ok(());
+        }
+        chat_core::folder::ensure(cwd)
+            .map_err(|error| i18n::t!("chat.err_folder", "message" => &error.to_string()))
+    }
+
     /// スレッド用の常駐 ACP セッションを起動する。バックグラウンドで `run_session` を回し、
     /// フォアグラウンドで受信イベントを [`Self::on_event`] に適用する。送信ハンドル・通し番号・
     /// 使用量の鍵（起動した宛先と env で決まる・R08）を返す。呼び手は鍵をスレッドに持たせる
@@ -7642,6 +8069,7 @@ PYEOF"#;
             .map(|thread| thread.id.clone())
             .unwrap_or_default();
         let host = self.dest_host.clone();
+        self.prepare_session_cwd(&cwd)?;
         // 組み込み・設定で足したエージェント（H1）のどちらも、今の設定の一覧から引く。
         let agent = settings::agent_by_label(cx, &agent_label)
             .ok_or_else(|| i18n::t!("agent.err_no_acp"))?;
@@ -7757,6 +8185,7 @@ PYEOF"#;
             .threads
             .get(thread_index)
             .map(|thread| acp_client::SessionPreferences {
+                login_prompt: true,
                 // 希望の無いスレッドは、権限の既定（O16）が「聞かずに進める」なら、この agent の在庫に
                 // ある「聞かない」モードで始める（在庫が無い初回は広告を受けた時に合わせる）。
                 mode: Some(thread.permission_mode.to_string())
@@ -7785,15 +8214,20 @@ PYEOF"#;
             })
             .unwrap_or_default();
         // claude.ai のコネクタを読み込まない設定なら、エージェントのプロセスへそう伝える
-        // （`settings.claude_ai_connectors`。Chat は下で常に切る）。
+        // （`settings.claude_ai_connectors`。Chat は `chat.connectors` で別に決める＝下の `chat_session_preferences`）。
         let mut preferences = preferences;
         if !settings::get(cx).claude_ai_connectors {
             preferences.preset.env.insert(
                 "ENABLE_CLAUDEAI_MCP_SERVERS".to_string(),
                 "false".to_string(),
             );
+        } else {
+            // オフにしたサービスとブロックした道具はモデルから隠す。`_meta.claudeCode` なので
+            // 他のエージェントは読まない。何も無ければ `_meta` は増えない。
+            preferences.preset.disallowed_tools =
+                settings_core::connector_disallowed_tools(&settings::get(cx).connectors);
         }
-        // Chat のスレッドはセッションの作り方が違う（プリセット・権限モード固定・MCP なし）。
+        // Chat のスレッドはセッションの作り方が違う（プリセット・チャットの権限モード・コネクタのスイッチ）。
         let preferences = self.chat_session_preferences(thread_index, preferences, cx);
         // 席のスレッドは権限モードと MCP を席の決まりで上書きする（FLEET-V2 §5.8）。
         let preferences = self.seat_session_preferences(thread_index, preferences, cx);
@@ -7916,10 +8350,12 @@ PYEOF"#;
             while let Some(event) = event_rx.next().await {
                 // 生成時の index ではなく、id で**現在位置**を引き直して配送する（並べ替え/クローズ耐性）。
                 // スレッドが閉じられていればイベントは捨てる（誤ったタブへ書かない）。
+                // **今のセッションの物だけ**届ける（`session_serial` の照合）。エージェントを選び替えた・
+                // 畳んだ後も、前のプロセスは落ちるまでの間に広告や開始の知らせを送ってくる。届けると
+                // Codex に替えたピルへ Claude のモデル一覧が上書きされ、前の id のせいで「引き継げません
+                // でした」が出る（2026-10-21・選んだ直後の先張りを撮って見つけた）。
                 let delivered = panel.update(cx, |panel, cx| {
-                    if let Some(index) = panel.thread_index_by_id(&thread_id) {
-                        panel.on_event(index, event, cx);
-                    }
+                    panel.deliver_session_event(&thread_id, serial, event, cx);
                 });
                 if delivered.is_err() {
                     return; // パネル破棄済み（ウィンドウを閉じた等）＝後始末も不要
@@ -7938,6 +8374,31 @@ PYEOF"#;
         Ok((command_tx, serial, usage_key))
     }
 
+    /// セッション `serial` の知らせを、そのスレッドが**今も同じセッションを使っている時だけ**届ける。
+    ///
+    /// エージェントを選び替えた・先張りを畳んだ後も、前のプロセスは落ちるまでの間に知らせを送ってくる。
+    /// 届けると前のエージェントの広告（モデル一覧）と会話 ID が今のスレッドを上書きし、前のプロセスの
+    /// 「起動直後に終了」が今のターンを失敗で閉じる（2026-11-02・Claude から Codex へ替えたスレッドに
+    /// Claude の ID とモデル「opus」が残り、送信が「終了コード 0」で失敗した）。閉じたスレッドの分は捨てる。
+    fn deliver_session_event(
+        &mut self,
+        thread_id: &str,
+        serial: u64,
+        event: AgentEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.thread_index_by_id(thread_id) else {
+            return;
+        };
+        if self
+            .threads
+            .get(index)
+            .is_some_and(|thread| thread.session_serial == serial)
+        {
+            self.on_event(index, event, cx);
+        }
+    }
+
     /// `run_session` の [`AgentEvent`] を transcript へ逐次反映する（ストリーミングの心臓部）。
     /// 増分テキストは直前の同種エントリへ連結（新ターンは先頭に User があるので自然に区切れる）。
     fn on_event(&mut self, thread_index: usize, event: AgentEvent, cx: &mut Context<Self>) {
@@ -7948,6 +8409,7 @@ PYEOF"#;
             thread_index == active && panel_visibly_active && !cx.reduce_motion();
         let mut start_token_ticker = false;
         let mut celebrate_now = false;
+        let mut logged_in = false;
         // 広告（モデル/思考量/モード）は agent 固有なので、受け取ったら在庫へ控えて他タブでも使う。
         // `thread` の借用が残っている間は self を触れないので、末尾でまとめて反映する。
         // 在庫の鍵はセッションを立てた時の鍵（[`Thread::stock_key`]・無ければ今の設定の鍵を末尾で引く）。
@@ -7979,7 +8441,10 @@ PYEOF"#;
         let Some(thread) = self.threads.get_mut(thread_index) else {
             return;
         };
-        let turn_finished = matches!(event, AgentEvent::TurnEnded { .. } | AgentEvent::Failed(_));
+        let turn_finished = matches!(
+            event,
+            AgentEvent::TurnEnded { .. } | AgentEvent::Failed(_) | AgentEvent::AuthRequired { .. }
+        );
         let turn_started = matches!(event, AgentEvent::TurnStarted);
         // 完了音・バンザイは**正常完了時のみ**（中断＝拒否/キャンセルや失敗では祝わない）。
         let turn_succeeded = matches!(
@@ -8001,6 +8466,7 @@ PYEOF"#;
         let mut files_touched: Option<(Vec<std::path::PathBuf>, Hsla)> = None;
         let mut session_id_changed = false;
         let resumed_session = matches!(event, AgentEvent::SessionStarted { resumed: true, .. });
+        let session_started = matches!(event, AgentEvent::SessionStarted { .. });
         let mut history_replayed = false;
         let mut seat_violation: Option<(SharedString, String)> = None;
         match event {
@@ -8023,7 +8489,8 @@ PYEOF"#;
                 // 起こしたばかりのセッション（先張りを含む）を、別スレッドの見回りが巻き込まないように。
                 thread.last_active_at_ms = now_unix_ms();
                 // 引き継げたか/引き継げなかったかの一言。前回 id が無い新規スレッドは黙って始める。
-                let had_previous = thread.acp_session_id.is_some();
+                // 先張りだけで畳まれた白紙のスレッドも id を持つが、失う会話が無いので何も言わない。
+                let had_previous = thread.acp_session_id.is_some() && !thread.entries.is_empty();
                 thread.session_note = if resumed {
                     Some(SharedString::from(i18n::t!("agent.session_resumed")))
                 } else if had_previous {
@@ -8375,10 +8842,38 @@ PYEOF"#;
                 mcp_tool,
                 respond,
             } => {
+                // Codex の MCP は Execute として届く。シェルと区別し、未知の MCP は確認する。
+                // 自前の読む道具だけは引数のパスを使って、添付かどうかを通常の裁定へ渡す。
+                let (kind, paths) = if mcp_tool && thread.chat.is_some() {
+                    let input = raw_input
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                    if let Some(input) = input.filter(|input| {
+                        input["server"] == "necoder_chat"
+                            && matches!(
+                                input["tool"].as_str(),
+                                Some("read_file" | "list_files" | "search")
+                            )
+                    }) {
+                        let paths = input["arguments"]["path"]
+                            .as_str()
+                            .map(|path| vec![path.to_string()])
+                            .unwrap_or(paths);
+                        (Some(acp_client::ToolCallKind::Read), paths)
+                    } else {
+                        (Some(acp_client::ToolCallKind::Other), paths)
+                    }
+                } else {
+                    (kind, paths)
+                };
                 // Chat は「ファイルを渡す = 触ってよいと伝える」で裁く（`chat.rs`）。それ以外は `None`。
-                let chat_permission = Self::chat_permission(thread, kind, &paths).or_else(|| {
-                    Self::seat_permission(thread, kind, &title, &tool_call_id, mcp_tool)
-                });
+                let connector_decision = Self::connector_permission(thread, &title, cx);
+                let connector_decided = connector_decision.is_some();
+                let chat_permission = connector_decision
+                    .or_else(|| Self::chat_permission(thread, kind, &paths))
+                    .or_else(|| {
+                        Self::seat_permission(thread, kind, &title, &tool_call_id, mcp_tool)
+                    });
                 // checkpoint は**書かれる前**にここで切る（M12-2）。手動でも自動 Allow でも一本道。
                 // 変更前内容は**常にディスクから全文を読む**。diff の old_text は Edit ツールだと
                 // **置換ハンクの断片**であり、全文として保存すると restore がファイルを断片へ
@@ -8456,13 +8951,18 @@ PYEOF"#;
                         // 間引くと別の選択肢を選んだことになる。出さない判断は描画側でする。
                         for option in &mut options {
                             if option.kind == PermissionKind::AllowAlways {
-                                option.label = i18n::t!("chat.allow_in_this_chat");
+                                option.label =
+                                    if settings_core::parse_connector_tool(&title).is_some() {
+                                        i18n::t!("chat.connector_always_allow")
+                                    } else {
+                                        i18n::t!("chat.allow_in_this_chat")
+                                    };
                             }
                         }
                         chat_grantable = grantable;
                     }
                 }
-                if auto_allow && thread.chat.is_some() {
+                if auto_allow && (thread.chat.is_some() || connector_decided) {
                     permission_waiting = false; // 聞いていないので「承認待ち」を鳴らさない
                 }
                 let storage = self.storage.clone();
@@ -8541,10 +9041,12 @@ PYEOF"#;
                 // （thread 借用中なので index 経由で後段に回す）
                 thread.running = false;
                 thread.pending_permission = None; // 念のため（通常は応答時に消える）
-                                                  // 裏のスレッドは「完了・未確認」を灯す（herdr の Done ラッチ＝見るまで残す）。
-                                                  // アクティブ（今見ている）スレッドは即 Idle に落とす。
-                if thread_index != active {
+                                                  // 見ていないスレッドは「未確認」を灯す（見るまで残す）。
+                                                  // 開いたままのタブでも、裏のプロジェクト・隠したパネル・
+                                                  // 別の窓なら見ていない。今見ているスレッドだけ即 Idle へ。
+                if thread_index != active || !panel_visibly_active {
                     thread.done = Some(reason);
+                    thread.done_at = Some(std::time::Instant::now());
                 }
                 // 遷移スナップショット（P1 素材②）: Done = 最後の発言の末尾 1〜2 文。
                 // 本文の無いターン（ツールのみ等）は直前の digest を保つ。
@@ -8564,6 +9066,20 @@ PYEOF"#;
                     .entries
                     .push(Entry::Agent(SharedString::from(message)));
             }
+            // claude.ai のコネクタを取り損ねたプロセスを起こし直している / 起こし直しても繋がらなかった
+            // （Chat・acp_client が送り直しまで面倒を見る）。走行状態は触らない（ターンは続いている）。
+            // 状態そのものは acp_client が判断に使う（UI は上の 2 つの知らせだけを出す）。
+            AgentEvent::Connectors(_) => {}
+            AgentEvent::ConnectorsReconnecting => {
+                thread.entries.push(Entry::Agent(SharedString::from(i18n::t!(
+                    "agent.connectors_reconnecting"
+                ))));
+            }
+            AgentEvent::ConnectorsUnavailable => {
+                thread.entries.push(Entry::Agent(SharedString::from(i18n::t!(
+                    "agent.connectors_unavailable"
+                ))));
+            }
             // 接続を渡すので task.env から読まなかった変数（issue #38 H3）。走行状態は触らない。
             AgentEvent::TaskEnvSkipped(names) => {
                 thread
@@ -8572,6 +9088,37 @@ PYEOF"#;
                         "agent.connection_task_env_skipped",
                         "names" => names.join(", ")
                     ))));
+            }
+            // 未ログイン。方式を選ばせる（失敗の行は出さない・セッションは待っている）。
+            AgentEvent::AuthRequired { choices, detail } => {
+                thread.auth_required = true;
+                thread.auth_choices = choices;
+                // 走っていた＝送った発話が断られた。先張りの断りは知らせも再送もしない。
+                let refused_prompt = std::mem::take(&mut thread.running);
+                thread.auth_resend |= refused_prompt;
+                thread.pending_permission = None;
+                thread.pending_elicitation = None;
+                // `None` = 捨てた prompt の知らせ（進行中のログインはそのまま）。理由つき = 通らなかった。
+                if detail.is_some() {
+                    thread.auth_detail = detail;
+                    thread.auth_login = None;
+                }
+                if refused_prompt && (thread_index != active || !panel_visibly_active) {
+                    thread.done = Some(TurnEnd::Interrupted);
+                    thread.done_at = Some(std::time::Instant::now());
+                }
+            }
+            AgentEvent::AuthLoginUrl(url) => {
+                if let Some(login) = thread.auth_login.as_mut() {
+                    login.url = Some(url);
+                }
+            }
+            AgentEvent::AuthLoginCompleted => {
+                thread.auth_required = false;
+                thread.auth_choices.clear();
+                thread.auth_login = None;
+                thread.auth_detail = None;
+                logged_in = std::mem::take(&mut thread.auth_resend);
             }
             AgentEvent::Failed(error) => {
                 // 遷移スナップショット（P1 素材③）: Failed = エラー文字列（1 行に畳む）。
@@ -8590,6 +9137,7 @@ PYEOF"#;
                 // その経路を自分で潰すことになる（adapter 0.75.1 の `respawnSignedOutSession`）。
                 if acp_client::is_auth_failure(&error) {
                     thread.auth_required = true;
+                    thread.auth_resend = true;
                     thread.pending_permission = None;
                     thread.pending_elicitation = None;
                 }
@@ -8599,11 +9147,13 @@ PYEOF"#;
                     thread.command_tx = None;
                 }
                 // 失敗も「注意を要する終わり方」＝裏のスレッドは Done(中断) として灯す。
-                if thread_index != active {
+                if thread_index != active || !panel_visibly_active {
                     thread.done = Some(TurnEnd::Interrupted);
+                    thread.done_at = Some(std::time::Instant::now());
                 }
             }
         }
+        self.persist_unseen_changes();
         // 引き継げた会話も書く: エージェント側の過去の会話を開いた時（O15）は、load が成功して初めて
         // この id が necoder の会話になる（失敗したら新しい id だけが残り、元の会話は一覧に残る）。
         if session_id_changed || resumed_session {
@@ -8686,6 +9236,10 @@ PYEOF"#;
             }
             self.schedule_idle_agent_sweep(cx);
         }
+        // 先張りのまま 1 度も送らないセッションにはターン終了が来ない。立った時点でも見回りを予約する。
+        if session_started {
+            self.schedule_idle_agent_sweep(cx);
+        }
         if permission_waiting {
             self.sync_running_registry(cx); // Blocked をレール/フッター/⌘O のロールアップへ即時反映
             self.ring_waiting(thread_index, cx);
@@ -8741,6 +9295,10 @@ PYEOF"#;
         // 送信はスレッド宛て（表示中のタブを変えない）なので、裏のタブでも完了した時点で流す。
         if turn_finished {
             self.flush_queued_prompt_at(thread_index, cx);
+        }
+        // ログインが通った: 断られていた最後の発話を同じセッションへ送り直す。
+        if logged_in {
+            self.resend_last_prompt_at(thread_index, cx);
         }
         if let Some((key, configs)) = stocked_configs {
             let key = key.unwrap_or_else(|| self.prospective_stock_key_at(thread_index, cx));
@@ -9203,8 +9761,22 @@ PYEOF"#;
                         let color = thread.color;
                         let drop_highlight = theme.bg2;
                         let tab_name = thread.name.clone();
+                        let activity = thread.activity();
+                        let state_layers = thread_state_layers(
+                            format!("thread-tab-state-{index}"),
+                            &theme,
+                            color,
+                            activity,
+                            thread
+                                .done_at
+                                .is_some_and(|at| at.elapsed() < attention::FINISH_FLASH),
+                            StateEdge::Top,
+                            self.window_active && !cx.reduce_motion(),
+                        );
                         div()
                             .id(("thread-tab", index))
+                            .relative()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .flex_none() // スクロール領域では潰さず自然幅を保つ（数が増えたら溢れさせてスクロール）
@@ -9221,6 +9793,7 @@ PYEOF"#;
                             } else {
                                 theme.bg0
                             }))
+                            .children(state_layers)
                             .child(
                                 div()
                                     .flex_1()
@@ -9229,7 +9802,16 @@ PYEOF"#;
                                     .gap(px(7.))
                                     .px(px(12.))
                                     .text_size(px(12.))
-                                    .text_color(if is_active { theme.fg0 } else { theme.fg1 })
+                                    .text_color(if is_active || wants_attention(activity) {
+                                        theme.fg0
+                                    } else if activity == ThreadActivity::Idle {
+                                        theme.fg2
+                                    } else {
+                                        theme.fg1
+                                    })
+                                    .when(wants_attention(activity), |element| {
+                                        element.font_weight(FontWeight::BOLD)
+                                    })
                                     .child(activity_dot(
                                         ("thtab-dot", index),
                                         8.0,
@@ -9283,6 +9865,7 @@ PYEOF"#;
                                         return; // 改名開始時は composer へフォーカスを移さない
                                     }
                                     this.switch_thread(index, cx);
+                                    this.mark_thread_viewed(index, cx); // 狙って開いた＝見た
                                     this.focus_composer(window, cx); // ⌘W が Agent に効くようフォーカスを寄せる
                                 }),
                             )
@@ -9521,8 +10104,22 @@ PYEOF"#;
             let is_active = index == active;
             let color = thread.color;
             let group_name = SharedString::from(format!("thread-row-{index}"));
+            let activity = thread.activity();
+            let state_layers = thread_state_layers(
+                format!("thread-row-state-{index}"),
+                &theme,
+                color,
+                activity,
+                thread
+                    .done_at
+                    .is_some_and(|at| at.elapsed() < attention::FINISH_FLASH),
+                StateEdge::Left,
+                self.window_active && !cx.reduce_motion(),
+            );
             div()
                 .id(("thread-row", index))
+                .relative()
+                .overflow_hidden()
                 .group(group_name.clone())
                 .flex()
                 .items_center()
@@ -9530,6 +10127,7 @@ PYEOF"#;
                 .cursor_pointer()
                 .when(is_active, |element| element.bg(theme.bg1))
                 .hover(|style| style.bg(theme.bg1))
+                .children(state_layers)
                 // 左 2px 色バー（active のみ・UI-SPEC の選択左バー準拠）。
                 .child(div().w(px(2.)).h_full().flex_none().bg(if is_active {
                     color
@@ -9558,7 +10156,14 @@ PYEOF"#;
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_size(px(12.5))
-                                .text_color(if is_active { theme.fg0 } else { theme.fg1 })
+                                .text_color(if is_active || wants_attention(activity) {
+                                    theme.fg0
+                                } else {
+                                    theme.fg1
+                                })
+                                .when(wants_attention(activity), |element| {
+                                    element.font_weight(FontWeight::BOLD)
+                                })
                                 .child(thread.name.clone()),
                         )
                         .child(
@@ -9608,6 +10213,7 @@ PYEOF"#;
                             return;
                         }
                         this.switch_thread(index, cx);
+                        this.mark_thread_viewed(index, cx); // 狙って開いた＝見た
                         this.focus_composer(window, cx);
                     }),
                 )
@@ -10250,6 +10856,7 @@ PYEOF"#;
         // 選択リージョンは可視 Entry だけをフレーム毎に作り直す。巨大 transcript でも offscreen の
         // StyledText/TextLayout を構築しない（ドラッグ選択は現在のビューポート内を対象にする）。
         self.transcript_regions.borrow_mut().clear();
+        self.styled_text_cache.borrow_mut().occurrences.clear();
         div()
             .id("agent-transcript")
             .track_focus(&self.transcript_focus)
@@ -10264,11 +10871,20 @@ PYEOF"#;
             } else {
                 CursorStyle::IBeam
             })
-            // List が wheel を処理し、親は浮遊ボタンの出没だけ再評価する。
-            .on_scroll_wheel(cx.listener(|_, _: &gpui::ScrollWheelEvent, _, cx| cx.notify()))
+            // List 自身がスクロール位置の更新後にこの View へ notify する。
+            // 浮遊ボタンもその描画で更新されるので、親からの重複通知は不要。
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(Self::on_transcript_mouse_down),
+            )
+            // リンクの上の右クリック = 開き方のメニュー（Finder で表示・パスをコピー等）。
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    if this.open_link_menu_at(event.position, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
             )
             // move は root 側で拾う（`on_mouse_move` は hover 中しか発火せず、composer 上へ
             // 引っ張った途端に途切れるため。composer リサイズと同じ作法）。
@@ -10309,7 +10925,9 @@ PYEOF"#;
                 .justify_center()
                 .text_size(px(12.5))
                 .text_color(theme.fg2)
-                .child(SharedString::from(i18n::t!("agent.empty", "key" => keymap_core::keystroke_label("cmd-shift-a"))))
+                .child(SharedString::from(
+                    i18n::t!("agent.empty", "key" => keymap_core::keystroke_label("cmd-shift-a")),
+                ))
                 .into_any_element();
         };
         let entry_count = thread.entries.len();
@@ -10538,7 +11156,7 @@ PYEOF"#;
                     .min_w_0() // flex 子の折り返しを許可（はみ出し防止）
                     .px(px(11.))
                     .py(px(8.))
-                    .text_size(px(13.5))
+                    .text_size(px(self.transcript_font_sizes.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.fg0)
                     .child(self.selectable_text(shown, cx));
@@ -10903,7 +11521,7 @@ PYEOF"#;
                     .flex_col()
                     .min_w_0()
                     .gap(px(6.))
-                    .text_size(px(12.5))
+                    .text_size(px(self.transcript_font_sizes.1))
                     .text_color(theme.fg0)
                     // テーマが回答の面（chat_agent_bg）を決めた時だけ塗る。既定は塗らない＝従来の見た目。
                     .when_some(theme.chat_agent_bg, |element, background| {
@@ -11025,12 +11643,13 @@ PYEOF"#;
             .enumerate()
             .map(|(block_index, block)| match block {
                 markdown::Block::Heading { level, text, spans } => {
-                    let size = match level {
-                        1 => 16.0,
-                        2 => 14.5,
-                        3 => 13.5,
-                        _ => 12.5,
-                    };
+                    let size = self.transcript_font_sizes.1
+                        + match level {
+                            1 => 3.5,
+                            2 => 2.0,
+                            3 => 1.0,
+                            _ => 0.0,
+                        };
                     div()
                         .pt(px(2.))
                         .text_size(px(size))
@@ -11222,8 +11841,8 @@ PYEOF"#;
         let theme = &self.theme;
         let layout = markdown::table_columns(&head, &rows);
         let columns = layout.len();
-        // 表示幅 1 単位 → px（transcript 本文 12.5px・ASCII 1 文字 ≒ 0.75em（折り返し余裕込み））。
-        let unit = 12.5 * 0.75;
+        // 表示幅 1 単位 → px（ASCII 1 文字 ≒ 本文サイズの 0.75em・折り返し余裕込み）。
+        let unit = self.transcript_font_sizes.1 * 0.75;
         let render_row =
             |mut cells: Vec<markdown::TableCell>, header: bool, cx: &mut Context<Self>| {
                 cells.resize_with(columns, || markdown::TableCell {
@@ -12285,11 +12904,27 @@ PYEOF"#;
         }
         let theme = self.theme.clone();
         let color = thread.color;
-        let login_command =
-            acp_client::AgentKind::by_label(&thread.agent).and_then(|kind| kind.login_command());
-        let body = match login_command {
-            Some(_) => i18n::t!("agent.auth_required_body"),
-            None => i18n::t!("agent.auth_required_body_generic", "agent" => thread.agent),
+        // 方式の広告があれば方式のボタン（ACP の authenticate）。無ければ従来のコマンドの案内。
+        let choices = thread.auth_choices.clone();
+        let login = thread.auth_login.clone();
+        let detail = thread.auth_detail.clone();
+        let login_command = acp_client::AgentKind::by_label(&thread.agent)
+            .and_then(|kind| kind.login_command())
+            .filter(|_| choices.is_empty());
+        let body = match (&login, choices.is_empty(), login_command) {
+            (Some(login), _, _) => {
+                i18n::t!("agent.auth_login_running", "method" => &login.method)
+            }
+            (None, false, _) => i18n::t!("agent.auth_login_choose", "agent" => thread.agent),
+            (None, true, Some(_)) => i18n::t!("agent.auth_required_body"),
+            (None, true, None) => {
+                i18n::t!("agent.auth_required_body_generic", "agent" => thread.agent)
+            }
+        };
+        let title = if choices.is_empty() {
+            i18n::t!("agent.auth_required_title")
+        } else {
+            i18n::t!("agent.auth_login_title")
         };
         let has_last_prompt = thread
             .entries
@@ -12300,7 +12935,7 @@ PYEOF"#;
         } else {
             i18n::t!("agent.auth_reconnect")
         };
-        let button = |id: &'static str, label: String| {
+        let button = |id: gpui::ElementId, label: String| {
             div()
                 .id(id)
                 .flex()
@@ -12313,6 +12948,28 @@ PYEOF"#;
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
                 .child(SharedString::from(label))
+        };
+        let quiet_button = |id: gpui::ElementId, label: String| {
+            button(id, label)
+                .border_1()
+                .border_color(theme.border)
+                .text_color(theme.fg1)
+                .hover(|style| style.bg(theme.bg3).text_color(theme.fg0))
+        };
+        let dismiss_label = if login.is_some() {
+            i18n::t!("agent.auth_login_cancel")
+        } else {
+            i18n::t!("agent.auth_dismiss")
+        };
+        let login_url = login.as_ref().and_then(|login| login.url.clone());
+        let show_reconnect = login.is_none();
+        let reconnect = if choices.is_empty() {
+            button("auth-reconnect".into(), reconnect_label)
+                .bg(color)
+                .text_color(theme.bg0)
+                .hover(|style| style.opacity(0.85))
+        } else {
+            quiet_button("auth-reconnect".into(), reconnect_label)
         };
         let card = div()
             .id("auth-card")
@@ -12340,7 +12997,7 @@ PYEOF"#;
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color)
-                            .child(SharedString::from(i18n::t!("agent.auth_required_title"))),
+                            .child(SharedString::from(title)),
                     )
                     .child(
                         div()
@@ -12357,6 +13014,16 @@ PYEOF"#;
                     .text_color(theme.fg1)
                     .child(SharedString::from(body)),
             )
+            // 前のログインが通らなかった理由（エージェントの言葉のまま）。
+            .when_some(detail, |card, detail| {
+                card.child(
+                    div()
+                        .id("auth-detail")
+                        .text_size(px(11.5))
+                        .text_color(theme.fg0)
+                        .child(SharedString::from(detail)),
+                )
+            })
             // 打つべきコマンド（等幅・承認カードの rawInput と同じ箱）
             .when_some(login_command, |card, command| {
                 card.child(
@@ -12380,26 +13047,42 @@ PYEOF"#;
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.))
-                    .child(
-                        button("auth-reconnect", reconnect_label)
-                            .bg(color)
-                            .text_color(theme.bg0)
-                            .hover(|style| style.opacity(0.85))
+                    // 方式はどれも同じ重さで並べる（エージェントの並び順のまま・necoder は勧めない）。
+                    .when(login.is_none(), |row| {
+                        row.children(choices.iter().enumerate().map(|(index, choice)| {
+                            let choice = choice.clone();
+                            quiet_button(("auth-method", index).into(), choice.name.clone())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _window, cx| {
+                                        this.start_auth_login(choice.clone(), cx)
+                                    }),
+                                )
+                        }))
+                    })
+                    .when_some(login_url, |row, url| {
+                        row.child(
+                            quiet_button(
+                                "auth-open-browser".into(),
+                                i18n::t!("agent.auth_login_open_browser"),
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _window, cx| this.reconnect_after_auth(cx)),
+                                cx.listener(move |_this, _, _window, cx| cx.open_url(&url)),
                             ),
-                    )
+                        )
+                    })
+                    .when(show_reconnect, |row| {
+                        row.child(reconnect.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _window, cx| this.reconnect_after_auth(cx)),
+                        ))
+                    })
                     .child(
-                        button("auth-dismiss", i18n::t!("agent.auth_dismiss"))
-                            .border_1()
-                            .border_color(theme.border)
-                            .text_color(theme.fg1)
-                            .hover(|style| style.bg(theme.bg3).text_color(theme.fg0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _window, cx| this.dismiss_auth_card(cx)),
-                            ),
+                        quiet_button("auth-dismiss".into(), dismiss_label).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _window, cx| this.dismiss_auth_card(cx)),
+                        ),
                     ),
             );
         Some(card.into_any_element())
@@ -12493,7 +13176,7 @@ PYEOF"#;
                             .min_w_0()
                             .text_size(px(12.5))
                             .text_color(theme.fg0)
-                            .child(pending.title.clone()),
+                            .child(connector_card_title(&pending.title)),
                     ),
             );
 
@@ -12539,9 +13222,11 @@ PYEOF"#;
                     .iter()
                     .enumerate()
                     .filter(|(_, option)| {
+                        // コネクタの「常に許可」は設定へ覚えるので、Chat でも出す。
                         !(self.chat_mode
                             && option.kind == PermissionKind::AllowAlways
-                            && pending.chat_grantable.is_empty())
+                            && pending.chat_grantable.is_empty()
+                            && settings_core::parse_connector_tool(&pending.title).is_none())
                     })
                     .map(|(index, option)| permission_button(index, option, color, &theme, cx)),
             );
@@ -12603,7 +13288,7 @@ PYEOF"#;
         composer_focused: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if !composer_focused {
+        if !composer_focused || self.slash.input == SlashInput::Inactive {
             return None;
         }
         let theme = self.theme.clone();
@@ -12869,6 +13554,11 @@ PYEOF"#;
 
     fn render_composer(&self, composer_focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
+        // 「書き込み: フォルダ + 添付」は、エージェントが聞いてくる既定のモードの時だけ本当のこと。
+        let chat_scope_applies = self.chat_mode
+            && self.threads.get(self.active).is_some_and(|thread| {
+                thread.permission_mode.as_ref() == chat_core::preset::PERMISSION_MODE
+            });
         let color = self.active_color();
         // 本文が `!` の間は「シェルへ行く」見た目（枠・宛先・実行ボタンを syn-mac に・#37）。
         let shell_mode = self.shell_input;
@@ -13141,13 +13831,11 @@ PYEOF"#;
                             .items_center()
                             .gap(px(6.))
                             .pt(px(6.))
-                            .when(!self.chat_mode, |row| {
-                                row.child(self.render_selector_pill(Selector::Agent, cx))
-                                    .child(self.render_selector_pill(Selector::Mode, cx))
-                            })
-                            // Chat は権限モードを選ばせない代わりに、書ける範囲を固定で示す
+                            .child(self.render_selector_pill(Selector::Agent, cx))
+                            .child(self.render_selector_pill(Selector::Mode, cx))
+                            // 既定のモードの間は、書ける範囲を示す
                             // （フォルダの中は自動で許可・渡したファイルは初回だけ確認・それ以外は拒否）。
-                            .when(self.chat_mode, |row| {
+                            .when(chat_scope_applies, |row| {
                                 row.child(
                                     div()
                                         .id("chat-write-scope")
@@ -13333,8 +14021,10 @@ impl Render for AgentPanel {
         // ウィンドウがアクティブ（このアプリを見ている）時だけマスコットをアニメさせる。
         // 非アクティブへ切替時は GPUI が on_active_status_change→refresh で再描画するので自動で静止に切替わる。
         let active = window.is_window_active();
+        let was_visible = self.is_visibly_active();
         self.window_active = active; // 完了音の「非アクティブ時のみ」判定が読む（P2）
         self.last_rendered_at = Some(std::time::Instant::now());
+        self.note_thread_on_screen(was_visible, cx);
         // 先頭項目が未確定（末尾へ飛んだ直後）の描画は直前値で組んでいる。この描画の prepaint で
         // 実値が決まるので、固定プロンプト・「前の指示へ」の出し分けを次フレームで確定させる。
         if self.transcript_top_item_pending() {
@@ -13427,6 +14117,8 @@ impl Render for AgentPanel {
             .children(self.render_rename_dialog(cx))
             // スレッドの右クリックメニュー（窓の座標で最前面に出す・O15）。
             .children(self.render_thread_menu(cx))
+            // transcript のリンクの右クリックメニュー（同じく最前面）。
+            .children(self.render_link_menu(cx))
     }
 }
 
@@ -13868,7 +14560,6 @@ pub fn activity_dot(
     if matches!(activity, ThreadActivity::Working) {
         return working_spinner(id, diameter, color);
     }
-    let ringed = matches!(activity, ThreadActivity::Done { .. });
     let half = matches!(activity, ThreadActivity::Blocked); // 承認待ち = 半円（mock ◐）
     let dim = matches!(activity, ThreadActivity::Idle);
     let hollow = matches!(activity, ThreadActivity::Done { interrupted: true });
@@ -13907,9 +14598,6 @@ pub fn activity_dot(
         .items_center()
         .justify_center()
         .size(px(outer))
-        .rounded(px(outer / 2.0))
-        .border_1()
-        .border_color(if ringed { color } else { color.alpha(0.0) })
         .child(dot);
 
     if dim {
@@ -14413,9 +15101,25 @@ fn agent_server_override(agent_id: &str, cx: &App) -> Option<acp_client::AgentOv
 /// 「聞かずに進める」権限モードの id か（O16）。Claude Code の `bypassPermissions`（と同じく bypass を
 /// 名に持つもの）、Qwen Code の `yolo`、Codex の `full-access`。この id のスレッドは、エージェントが
 /// それでも許可を聞いてきたら UI でも自動で許可する（モード切替のレースの窓で止めない）。
+/// 確認カードの題名。コネクタの道具は `Gmail · list_labels` の形で見せる（内部名を読ませない）。
+fn connector_card_title(title: &SharedString) -> SharedString {
+    match settings_core::parse_connector_tool(title) {
+        Some((key, tool)) => {
+            let service = key
+                .strip_prefix("claude_ai_")
+                .unwrap_or(key)
+                .replace('_', " ");
+            SharedString::from(format!("{service} · {tool}"))
+        }
+        None => title.clone(),
+    }
+}
+
 fn is_bypass_mode(mode_id: &str) -> bool {
     let lowered = mode_id.to_lowercase();
-    lowered.contains("bypass") || lowered == "yolo" || lowered == "full-access"
+    lowered.contains("bypass")
+        || lowered == "yolo"
+        || matches!(lowered.as_str(), "full-access" | "agent-full-access")
 }
 
 /// 広告されたモードのうち「聞かずに進める」もの（広告の順で最初の 1 つ）。無ければ `None`。
@@ -14593,7 +15297,34 @@ fn thread_from_storage(
         .iter()
         .any(|thread_id| thread_id == id);
     thread.muted = muted_thread_ids(storage).iter().any(|muted| muted == id);
+    restore_unseen_mark(&mut thread, &unseen_thread_marks(storage));
     thread
+}
+
+/// 未確認の印（スレッド id と、中断・失敗で終わったか）。読めなければ印なしで始める。
+fn unseen_thread_marks(storage: &storage::Storage) -> Vec<(String, bool)> {
+    match storage.load_unseen_threads() {
+        Ok(marks) => marks,
+        Err(error) => {
+            eprintln!("未確認の印を読めない（印なしで始めます）: {error:#}");
+            Vec::new()
+        }
+    }
+}
+
+fn restore_unseen_mark(thread: &mut Thread, marks: &[(String, bool)]) {
+    let mark = marks
+        .iter()
+        .find(|(thread_id, _)| *thread_id == thread.id)
+        .map(|(_, interrupted)| {
+            if *interrupted {
+                TurnEnd::Interrupted
+            } else {
+                TurnEnd::Completed
+            }
+        });
+    thread.done = mark;
+    thread.persisted_unseen = mark;
 }
 
 /// ミュート中のスレッド id（O12）。読めなければ「全部鳴る」に倒す（黙って通知を消すよりまし）。
@@ -14635,6 +15366,8 @@ fn seed_threads() -> Vec<Thread> {
         color: thread_color(0),
         running: false,
         done: None,
+        done_at: None,
+        persisted_unseen: None,
         turn_started_at: None,
         // 種スレッドにも実感のある時刻を（offscreen 検証で「開始/入力」表示が写る）。
         created_at_ms: now_unix_ms() - 2 * 60 * 60 * 1000,
@@ -14671,6 +15404,10 @@ fn seed_threads() -> Vec<Thread> {
         session_serial: 0,
         session_used: false,
         auth_required: false,
+        auth_choices: Vec::new(),
+        auth_login: None,
+        auth_detail: None,
+        auth_resend: false,
         chat: None,
         session_resumable: false,
         last_active_at_ms: 0,
@@ -15684,6 +16421,139 @@ PYEOF"#;
         let _ = std::fs::remove_file(settings_path);
     }
 
+    /// スクロールで可視項目の順序が変わっても本文の Entity を使い回す。
+    /// 同じ項目を計測・描画で複数回組む場合は独立した TextLayout が必要。
+    #[gpui::test]
+    fn transcript_text_cache_survives_visible_range_changes(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "scroll_text_cache");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            let frame = |panel: &mut AgentPanel, items: &[usize], cx: &mut Context<AgentPanel>| {
+                // 実際の描画と同じ経路でフレーム内の登録を初期化する。
+                let _transcript = panel.render_transcript(cx);
+                for &item in items {
+                    panel
+                        .transcript_region_cursor
+                        .set(RegionId { item, sub: 0 });
+                    let text = if item == 11 || item == 12 {
+                        "同じ本文 日本語".into()
+                    } else {
+                        format!("本文 {item} 日本語").into()
+                    };
+                    let _element = panel.selectable_text(text, cx);
+                }
+                panel
+                    .transcript_regions
+                    .borrow()
+                    .iter()
+                    .map(|region| region.styled.clone())
+                    .collect::<Vec<_>>()
+            };
+            let first = frame(panel, &[10, 11, 11, 12], cx);
+            assert_ne!(
+                first[0].entity_id(),
+                first[1].entity_id(),
+                "別の項目は別のレイアウト"
+            );
+            assert_ne!(
+                first[1].entity_id(),
+                first[2].entity_id(),
+                "同一フレームの重複計測も分離"
+            );
+            let scrolled = frame(panel, &[11, 11, 12, 13], cx);
+            assert_eq!(
+                first[1].entity_id(),
+                scrolled[0].entity_id(),
+                "可視範囲が動いても再利用"
+            );
+            assert_eq!(first[2].entity_id(), scrolled[1].entity_id());
+            assert_eq!(first[3].entity_id(), scrolled[2].entity_id());
+            let reversed = frame(panel, &[12, 11, 11, 10], cx);
+            assert_eq!(
+                first[0].entity_id(),
+                reversed[3].entity_id(),
+                "末尾追従の逆順でも再利用"
+            );
+            assert_eq!(first[1].entity_id(), reversed[1].entity_id());
+            assert_eq!(first[2].entity_id(), reversed[2].entity_id());
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// ホイールイベントを実際に配送し、List だけの通知で表示位置が更新されることを確かめる。
+    #[gpui::test]
+    fn transcript_wheel_scroll_updates_view_and_reuses_text(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "scroll_reuse_wheel");
+        let (panel, cx) = cx.add_window_view(|_window, cx| {
+            let mut panel = AgentPanel::new(Theme::dark(), cx);
+            let active = panel.active;
+            panel.threads[active].entries = (0..12)
+                .map(|index| {
+                    Entry::Agent(
+                        format!("本文 {index} 日本語の段落です。\n\n二段落目 {index} です。")
+                            .into(),
+                    )
+                })
+                .collect();
+            panel.reset_transcript_list(true);
+            panel
+        });
+        cx.simulate_resize(gpui::size(px(600.), px(800.)));
+        cx.run_until_parked();
+        let (position, before, entities) = panel.update(cx, |panel, _cx| {
+            let entities: HashSet<_> = panel
+                .transcript_regions
+                .borrow()
+                .iter()
+                .map(|region| region.styled.entity_id())
+                .collect();
+            (
+                panel.transcript_list.viewport_bounds().center(),
+                panel.transcript_list.logical_scroll_top(),
+                entities,
+            )
+        });
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(120.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            let after = panel.transcript_list.logical_scroll_top();
+            assert!(
+                after.item_ix < before.item_ix
+                    || (after.item_ix == before.item_ix
+                        && after.offset_in_item < before.offset_in_item),
+                "ホイールで過去の本文へ動く"
+            );
+            assert!(
+                panel.render_jump_to_latest(cx).is_some(),
+                "最新へボタンも更新する"
+            );
+            let regions = panel.transcript_regions.borrow();
+            assert!(
+                regions.iter().any(|region| region.bounds.get().is_some()
+                    && entities.contains(&region.styled.entity_id())),
+                "表示中の本文 Entity を再利用する"
+            );
+            // スクロール後の表示位置から文字を拾える（古い TextLayout の座標を使わない）。
+            let region = regions
+                .iter()
+                .find(|region| region.bounds.get().is_some())
+                .unwrap();
+            let point = region.bounds.get().unwrap().center();
+            let expected = region.id;
+            drop(regions);
+            assert_eq!(
+                panel.transcript_point_at(point, cx).unwrap().region,
+                expected
+            );
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
     /// 回帰: transcript のクリックは、`list` が**高さを測るためだけに描いた**リージョンを踏んでも
     /// 落ちない（v0.1.15 のクラッシュ・2026-09-11）。`list` は可視範囲だけを描き、可視外のエントリは
     /// 計測のために描いて捨てる（= 画面上の位置を持たない）。しかも末尾追従中は下から上へ描くので、
@@ -16268,6 +17138,168 @@ PYEOF"#;
                 )
                 .count();
             assert_eq!(resent, 2, "直近の指示を送り直す");
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    fn auth_choices_for_test() -> Vec<acp_client::AuthChoice> {
+        vec![
+            acp_client::AuthChoice {
+                id: "oauth".into(),
+                name: "Log in with Google".into(),
+            },
+            acp_client::AuthChoice {
+                id: "api-key".into(),
+                name: "API key".into(),
+            },
+        ]
+    }
+
+    /// ACP のログイン: 方式を受けるとカードを立て、失敗の行は出さず、生成中を畳む。方式を押すと
+    /// `authenticate` を頼み、通ったら最後の発話を**重ねずに**送り直す。
+    #[gpui::test]
+    fn auth_required_offers_methods_and_resends_once_after_login(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "auth_methods");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            let (command_tx, mut command_rx) = mpsc::unbounded::<SessionCommand>();
+            panel.threads[active].command_tx = Some(command_tx);
+            panel.threads[active]
+                .entries
+                .push(Entry::User("やあ".into()));
+            panel.threads[active].running = true;
+
+            panel.on_event(
+                active,
+                AgentEvent::AuthRequired {
+                    choices: auth_choices_for_test(),
+                    detail: None,
+                },
+                cx,
+            );
+            let thread = &panel.threads[active];
+            assert!(thread.auth_required);
+            assert!(!thread.running, "ログイン待ちは生成中にしない");
+            assert_eq!(thread.auth_choices.len(), 2);
+            assert_eq!(thread.entries.len(), 1, "失敗の行を足さない");
+
+            panel.start_auth_login(auth_choices_for_test()[0].clone(), cx);
+            assert!(matches!(
+                command_rx.try_recv(),
+                Ok(SessionCommand::Authenticate(id)) if id == "oauth"
+            ));
+            let login = panel.threads[active].auth_login.clone().expect("進行中");
+            assert_eq!(login.method, "Log in with Google");
+
+            panel.on_event(
+                active,
+                AgentEvent::AuthLoginUrl("https://accounts.example/auth".into()),
+                cx,
+            );
+            let login = panel.threads[active].auth_login.clone().expect("進行中");
+            assert_eq!(login.url.as_deref(), Some("https://accounts.example/auth"));
+
+            // 捨てた prompt の知らせ（理由なし）では進行中のログインを消さない。
+            panel.on_event(
+                active,
+                AgentEvent::AuthRequired {
+                    choices: auth_choices_for_test(),
+                    detail: None,
+                },
+                cx,
+            );
+            assert!(panel.threads[active].auth_login.is_some());
+
+            // 通らなかった理由はカードに出て、方式を選び直せる。
+            panel.on_event(
+                active,
+                AgentEvent::AuthRequired {
+                    choices: auth_choices_for_test(),
+                    detail: Some("API key is not set".into()),
+                },
+                cx,
+            );
+            let thread = &panel.threads[active];
+            assert!(thread.auth_login.is_none());
+            assert_eq!(thread.auth_detail.as_deref(), Some("API key is not set"));
+
+            panel.on_event(active, AgentEvent::AuthLoginCompleted, cx);
+            let thread = &panel.threads[active];
+            assert!(!thread.auth_required, "通ったらカードを消す");
+            assert!(thread.auth_choices.is_empty());
+            assert!(thread.auth_detail.is_none());
+            let users = thread
+                .entries
+                .iter()
+                .filter(|entry| matches!(entry, Entry::User(text) if text.as_ref() == "やあ"))
+                .count();
+            assert_eq!(users, 1, "返事の無い発話は重ねない");
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// 発話を送っていないセッション（先張り・復元）がログインで断られても、通った時に古い発話を
+    /// 送り直さない。裏のスレッドでも未確認の印を付けない。
+    #[gpui::test]
+    fn login_without_a_refused_prompt_resends_nothing(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "auth_prewarm");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            let (command_tx, _command_rx) = mpsc::unbounded::<SessionCommand>();
+            let thread = &mut panel.threads[active];
+            thread.command_tx = Some(command_tx);
+            thread.entries.push(Entry::User("前の発話".into()));
+            thread.entries.push(Entry::Agent("前の返事".into()));
+            let before = thread.entries.len();
+            thread.running = false;
+            thread.done = None;
+
+            panel.on_event(
+                active,
+                AgentEvent::AuthRequired {
+                    choices: auth_choices_for_test(),
+                    detail: None,
+                },
+                cx,
+            );
+            assert!(panel.threads[active].auth_required, "方式は見せる");
+            panel.on_event(active, AgentEvent::AuthLoginCompleted, cx);
+            let thread = &panel.threads[active];
+            assert!(!thread.auth_required);
+            assert_eq!(thread.entries.len(), before, "古い発話を送り直さない");
+            assert!(!thread.running);
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// ログイン中の「やめる」はプロセスごと止める（ブラウザを待ち続けない）。ログイン前に閉じるだけなら
+    /// セッションは残す。
+    #[gpui::test]
+    fn cancelling_a_login_drops_the_session(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "auth_cancel");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            let (command_tx, _command_rx) = mpsc::unbounded::<SessionCommand>();
+            panel.threads[active].command_tx = Some(command_tx);
+            panel.on_event(
+                active,
+                AgentEvent::AuthRequired {
+                    choices: auth_choices_for_test(),
+                    detail: None,
+                },
+                cx,
+            );
+            panel.dismiss_auth_card(cx);
+            assert!(!panel.threads[active].auth_required);
+            assert!(panel.threads[active].command_tx.is_some(), "閉じるだけ");
+
+            panel.start_auth_login(auth_choices_for_test()[0].clone(), cx);
+            panel.dismiss_auth_card(cx);
+            assert!(panel.threads[active].auth_login.is_none());
+            assert!(panel.threads[active].command_tx.is_none(), "やめたら止める");
         });
         let _ = std::fs::remove_file(settings_path);
     }
@@ -17553,6 +18585,62 @@ PYEOF"#;
         let _ = std::fs::remove_file(settings_path);
     }
 
+    /// 設定変更で本文のキャッシュを作り直し、開いている会話へ反映する。無関係な設定では捨てない。
+    #[gpui::test]
+    fn transcript_font_sizes_follow_saved_settings(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "transcript_fonts");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        let cached_text = panel.update(cx, |panel, cx| {
+            assert_eq!(panel.transcript_font_sizes, (15.0, 13.0));
+            panel.threads[panel.active]
+                .entries
+                .push(Entry::Agent("返答本文".into()));
+            let _element = panel.push_selectable("返答本文".into(), Vec::new(), cx);
+            let cached_text = panel
+                .styled_text_cache
+                .borrow()
+                .items
+                .values()
+                .next()
+                .unwrap()
+                .2
+                .entity_id();
+            settings::set_user_value(cx, "tab_size", serde_json::json!(2)).unwrap();
+            cached_text
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            assert!(panel
+                .styled_text_cache
+                .borrow()
+                .items
+                .values()
+                .any(|(_, _, text)| text.entity_id() == cached_text));
+            settings::set_user_value(cx, "agent_user_font_size", serde_json::json!(18)).unwrap();
+            settings::set_user_value(cx, "agent_font_size", serde_json::json!(16.5)).unwrap();
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, _cx| {
+            assert_eq!(panel.transcript_font_sizes, (18.0, 16.5));
+            assert!(panel
+                .styled_text_cache
+                .borrow()
+                .items
+                .values()
+                .all(|(_, _, text)| text.entity_id() != cached_text));
+            assert!(matches!(
+                panel.threads[panel.active].entries.last(),
+                Some(Entry::Agent(text)) if text == "返答本文"
+            ));
+        });
+        let saved = settings_core::SettingsStore::from_json_layers(&[
+            &std::fs::read_to_string(&settings_path).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(saved.settings().agent_font_sizes(), (18.0, 16.5));
+        std::fs::remove_file(settings_path).unwrap();
+    }
+
     fn init_test_settings(cx: &mut gpui::TestAppContext, label: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "necoder_agent_{label}_{}_{}.json",
@@ -17928,6 +19016,191 @@ PYEOF"#;
 
     /// スレッドのミュートは再起動をまたいで残る（O12）。以前は DB に置き場が無く、起動のたびに
     /// 黙って解除されていた（鳴らしたくないスレッドが翌朝また鳴る）。
+    /// 開いたままのタブでも、見ていない間に終わったら未確認になる（UI-SPEC §8）。以前は「アクティブな
+    /// タブ＝見ている」と決めつけていて、裏のプロジェクトで開いたままのタブの完了が記録されなかった。
+    #[gpui::test]
+    fn a_turn_that_ends_off_screen_stays_unread_even_on_the_open_tab(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_path = init_test_settings(cx, "unread-open-tab");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            panel.threads[active].muted = true; // 完了音を鳴らさない
+            let end_turn = |panel: &mut AgentPanel, cx: &mut Context<AgentPanel>| {
+                panel.threads[active].running = true;
+                panel.on_event(
+                    active,
+                    AgentEvent::TurnEnded {
+                        reason: TurnEnd::Completed,
+                    },
+                    cx,
+                );
+            };
+
+            // 画面に出ていない（隠したパネル・裏のプロジェクト）。
+            panel.window_active = true;
+            panel.last_rendered_at = None;
+            end_turn(panel, cx);
+            assert_eq!(
+                panel.threads[active].activity(),
+                ThreadActivity::Done { interrupted: false }
+            );
+
+            // 別のアプリを見ている。
+            panel.threads[active].done = None;
+            panel.window_active = false;
+            panel.last_rendered_at = Some(std::time::Instant::now());
+            end_turn(panel, cx);
+            assert_eq!(
+                panel.threads[active].activity(),
+                ThreadActivity::Done { interrupted: false }
+            );
+
+            // 目の前で終わった。
+            panel.threads[active].done = None;
+            panel.window_active = true;
+            panel.last_rendered_at = Some(std::time::Instant::now());
+            end_turn(panel, cx);
+            assert_eq!(panel.threads[active].activity(), ThreadActivity::Idle);
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// 素通りでは未確認を消さず、留まったら消す。狙って開いたら即座に消す。
+    #[gpui::test]
+    fn passing_through_a_tab_keeps_it_unread_but_staying_or_opening_clears_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let settings_path = init_test_settings(cx, "unread-dwell");
+        let (panel, vcx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        let done = ThreadActivity::Done { interrupted: false };
+        vcx.update(|window, _cx| window.activate_window());
+        vcx.run_until_parked();
+        panel.update(vcx, |panel, cx| {
+            panel.new_thread(cx);
+            panel.new_thread(cx);
+            panel.new_thread(cx);
+            panel.switch_thread(0, cx);
+            for index in 1..4 {
+                panel.threads[index].done = Some(TurnEnd::Completed);
+            }
+            panel.window_active = true;
+            panel.last_rendered_at = Some(std::time::Instant::now());
+
+            // ⌃Tab で 1 を通り過ぎて 2 へ。
+            panel.switch_thread(1, cx);
+            panel.note_thread_on_screen(true, cx);
+            assert_eq!(
+                panel.threads[1].activity(),
+                done,
+                "切り替えただけでは消えない"
+            );
+            panel.switch_thread(2, cx);
+            panel.note_thread_on_screen(true, cx);
+        });
+        vcx.executor().advance_clock(VIEW_DWELL * 2);
+        vcx.run_until_parked();
+        panel.update(vcx, |panel, cx| {
+            assert_eq!(
+                panel.threads[1].activity(),
+                done,
+                "素通りのタブは未確認のまま"
+            );
+            assert_eq!(
+                panel.threads[2].activity(),
+                ThreadActivity::Idle,
+                "留まったら消える"
+            );
+
+            // 狙って開く = 待たずに消える。
+            panel.focus_thread(3, cx);
+            assert_eq!(panel.threads[3].activity(), ThreadActivity::Idle);
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// あなた待ちは見ても消えない（答えるまで残る）。
+    #[gpui::test]
+    fn viewing_a_waiting_thread_does_not_clear_it(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "viewed-waiting");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.debug_ask_question(cx);
+            let active = panel.active;
+            panel.threads[active].done = Some(TurnEnd::Completed);
+            panel.mark_thread_viewed(active, cx);
+            assert_eq!(panel.threads[active].activity(), ThreadActivity::Blocked);
+            assert_eq!(
+                panel.attention_counts(),
+                AttentionCounts {
+                    waiting: 1,
+                    unread: 0,
+                    working: 0
+                }
+            );
+        });
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    #[gpui::test]
+    fn an_unread_mark_survives_a_restart_until_the_thread_is_viewed(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "unread-restart");
+        let db_path = std::env::temp_dir().join(format!(
+            "necoder_agent_unread_restart_{}_{}.db",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let storage = storage::Storage::open(&db_path).expect("DB を開ける");
+        storage
+            .upsert_thread(
+                "unread-1",
+                "裏で終わったスレッド",
+                0,
+                "",
+                None,
+                Some("Claude Code"),
+                None,
+                0,
+                0,
+            )
+            .expect("スレッド行を書ける");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_storage(storage.clone(), cx);
+            let active = panel.active;
+            panel.threads[active].muted = true;
+            panel.threads[active].running = true;
+            panel.last_rendered_at = None; // 見ていない
+            panel.on_event(
+                active,
+                AgentEvent::TurnEnded {
+                    reason: TurnEnd::Interrupted,
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            storage.load_unseen_threads().expect("読める"),
+            vec![("unread-1".to_string(), true)]
+        );
+
+        let restarted = cx.new(|cx| AgentPanel::new(Theme::dark(), cx));
+        restarted.update(cx, |panel, cx| {
+            panel.set_storage(storage.clone(), cx);
+            let active = panel.active;
+            assert_eq!(
+                panel.threads[active].activity(),
+                ThreadActivity::Done { interrupted: true },
+                "未確認が再起動で消えた"
+            );
+            panel.mark_thread_viewed(active, cx);
+        });
+        assert!(storage.load_unseen_threads().expect("読める").is_empty());
+        let _ = std::fs::remove_file(settings_path);
+        let _ = std::fs::remove_file(db_path);
+    }
+
     #[gpui::test]
     fn thread_mute_survives_a_restart(cx: &mut gpui::TestAppContext) {
         let settings_path = init_test_settings(cx, "mute-restart");
@@ -18108,6 +19381,17 @@ PYEOF"#;
             assert_eq!(panel.prewarm_target(cx), None);
             panel.prewarm_allowed = true;
 
+            // 見ていないプロジェクトのパネル（起動時にレールの数だけ立てない）。
+            panel.set_on_screen(false, cx);
+            assert_eq!(panel.prewarm_target(cx), None);
+            let generation = panel.prewarm_gen;
+            panel.set_on_screen(true, cx);
+            assert_ne!(panel.prewarm_gen, generation, "見え始めたら予約する");
+            assert_eq!(
+                panel.prewarm_target(cx).as_deref(),
+                Some(active_id.as_str())
+            );
+
             // 設定で off にできる（idle メモリを優先したい人向け。既定は on）。
             settings::set_user_value(cx, "agent_prewarm", serde_json::Value::Bool(false))
                 .expect("設定を保存できる");
@@ -18118,6 +19402,70 @@ PYEOF"#;
                 panel.prewarm_target(cx).as_deref(),
                 Some(active_id.as_str())
             );
+        });
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 使わないにしているエージェントの先張りは起こす前に断られる。その時に試行の印を残すと、設定で
+    /// オンにしても見ているタブは張り直されず、最初に送るまでピル（モデル等）が空のままになる
+    /// （2026-10-21・更新で全部オフに戻り、オンにし直しても一覧が出なかった）。断られたら印を残さず、
+    /// 設定が変わったら張り直しを予約する。
+    #[gpui::test]
+    fn turning_an_agent_on_prewarms_the_visible_thread(cx: &mut gpui::TestAppContext) {
+        let path = std::env::temp_dir().join(format!(
+            "necoder_agent_prewarm_after_enable_{}_{}.json",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::write(
+            &path,
+            r#"{"onboarded":true,"default_agent":"DeepSeek Harness","enabled_agents":[],
+                "agent_servers":{"dsh":{"name":"DeepSeek Harness",
+                                        "command":"definitely-not-dsh-acp","args":["--stdio"]}}}"#,
+        )
+        .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(path.clone()), None, cx));
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        let active_id = panel.update(cx, |panel, cx| {
+            panel.set_destination(
+                "necoder".into(),
+                None,
+                LocalHost::shared(),
+                Some(std::env::temp_dir()),
+                cx,
+            );
+            let active_id = panel.threads[panel.active].id.clone();
+            panel.threads[panel.active].agent = "DeepSeek Harness".into();
+            // オフのまま先張りを試す（再起動直後・更新で全部オフに戻った直後と同じ）。
+            panel.prewarm_thread(&active_id, cx);
+            assert!(panel.threads[panel.active].command_tx.is_none());
+            assert!(
+                !panel.prewarmed.contains(&active_id),
+                "断られた先張りは試行の印を残さない"
+            );
+            assert_eq!(
+                panel.prewarm_target(cx).as_deref(),
+                Some(active_id.as_str()),
+                "オンにすれば張り直せる"
+            );
+            active_id
+        });
+        let generation = panel.update(cx, |panel, _cx| panel.prewarm_gen);
+        // 設定 › エージェントでオンにする。設定の observer が張り直しを予約する。
+        cx.update(|_window, cx| {
+            settings::set_user_value(cx, "enabled_agents", serde_json::json!(["dsh"]))
+                .expect("書ける")
+        });
+        panel.update(cx, |panel, cx| {
+            assert_ne!(
+                panel.prewarm_gen, generation,
+                "オンにしたら見ているタブの先張りを予約する"
+            );
+            // オンにした後の先張りは本当にセッションを立てる。立ったら 1 回きりの印が付く（立った後の
+            // 失敗＝コマンドが見つからない等は背景で起き、連打しない側の規律に入る）。
+            panel.prewarm_thread(&active_id, cx);
+            assert!(panel.threads[panel.active].command_tx.is_some());
+            assert!(panel.prewarmed.contains(&active_id));
         });
         let _ = std::fs::remove_file(path);
     }
@@ -18232,6 +19580,81 @@ PYEOF"#;
                 .entries
                 .push(Entry::User("こんにちは".into()));
             assert!(panel.agent_selector_locked());
+        });
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// エージェントを替えた後に前のセッションが送ってくる知らせは、今のスレッドに届けない。
+    /// 2026-11-02: Claude の先張りが立ち上がる途中で Codex へ替えたスレッドに、Claude の会話 ID と
+    /// モデル「opus」が残り、送ったターンが「起動直後に終了しました（終了コード 0）」で閉じた。
+    #[gpui::test]
+    fn a_replaced_session_cannot_touch_the_thread(cx: &mut gpui::TestAppContext) {
+        let path = init_test_settings(cx, "replaced-session");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            let thread_id = panel.threads[active].id.clone();
+            // Claude の先張り（通し番号 7）が立ち上がる途中で Codex へ替える。
+            let (claude_tx, _claude_rx) = futures::channel::mpsc::unbounded();
+            panel.threads[active].command_tx = Some(claude_tx);
+            panel.threads[active].session_serial = 7;
+            panel.select_option(Selector::Agent, "Codex".into(), cx);
+            assert_eq!(
+                panel.threads[active].session_serial, 0,
+                "前のセッションの番号を外す"
+            );
+            // Codex のセッション（通し番号 8）で送ったターンが走っている。
+            let (codex_tx, _codex_rx) = futures::channel::mpsc::unbounded();
+            panel.threads[active].command_tx = Some(codex_tx);
+            panel.threads[active].session_serial = 8;
+            panel.threads[active]
+                .entries
+                .push(Entry::User("カルテに要る前提は？".into()));
+            panel.threads[active].running = true;
+            let entries_before = panel.threads[active].entries.len();
+
+            // 前の Claude のプロセスが、落ちるまでの間に送ってくる知らせ。
+            for event in [
+                AgentEvent::SessionStarted {
+                    session_id: "claude-session".into(),
+                    resumed: false,
+                    resumable: true,
+                    steerable: true,
+                },
+                AgentEvent::Configs(vec![config(
+                    ConfigCategory::Model,
+                    "opus",
+                    &[("opus", "Opus")],
+                )]),
+                AgentEvent::Failed("エージェントが起動直後に終了しました（終了コード 0）".into()),
+            ] {
+                panel.deliver_session_event(&thread_id, 7, event, cx);
+            }
+            let thread = &panel.threads[active];
+            assert!(
+                thread.acp_session_id.is_none(),
+                "Claude の会話 ID を持たない"
+            );
+            assert!(thread.configs.is_empty(), "Claude のモデル一覧を持たない");
+            assert!(thread.running, "前のプロセスの失敗で今のターンを閉じない");
+            assert_eq!(
+                thread.entries.len(),
+                entries_before,
+                "transcript に何も足さない"
+            );
+
+            // 今のセッション（Codex）の知らせは届く。
+            panel.deliver_session_event(
+                &thread_id,
+                8,
+                AgentEvent::Configs(vec![config(
+                    ConfigCategory::Model,
+                    "gpt-6.1-sol",
+                    &[("gpt-6.1-sol", "6.1 Sol")],
+                )]),
+                cx,
+            );
+            assert_eq!(panel.threads[active].configs.len(), 1);
         });
         let _ = std::fs::remove_file(path);
     }
@@ -18946,6 +20369,63 @@ PYEOF"#;
         );
         let _ = std::fs::remove_file(settings_path);
     }
+    /// リンクの右クリックメニュー: ローカルのファイルは Finder / 既定のアプリ / コピーを並べ、
+    /// 相対パスはプロジェクトの中だけ。URL は開くとコピーだけ。コピーはクリップボードへ書く。
+    #[gpui::test]
+    fn link_menu_lists_actions_and_copies(cx: &mut gpui::TestAppContext) {
+        use link_menu::LinkMenuAction;
+        let settings_path = init_test_settings(cx, "link-menu");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        let root = PathBuf::from("/tmp/necoder-link-menu");
+        let inside = LinkDestination::File {
+            path: root.join("mockups/history-lr.html"),
+            line: None,
+            column: None,
+        };
+        let outside = LinkDestination::File {
+            path: PathBuf::from("/etc/hosts"),
+            line: None,
+            column: None,
+        };
+        let url = LinkDestination::Url("https://necoder.com".into());
+        panel.update(cx, |panel, cx| {
+            panel.dest_cwd = Some(root.clone());
+            assert_eq!(
+                panel.link_menu_actions(&inside),
+                [
+                    LinkMenuAction::Open,
+                    LinkMenuAction::Reveal,
+                    LinkMenuAction::OpenWithDefaultApp,
+                    LinkMenuAction::CopyPath,
+                    LinkMenuAction::CopyRelativePath,
+                ]
+            );
+            assert!(
+                !panel
+                    .link_menu_actions(&outside)
+                    .contains(&LinkMenuAction::CopyRelativePath),
+                "プロジェクトの外に相対パスは無い"
+            );
+            assert_eq!(
+                panel.link_menu_actions(&url),
+                [LinkMenuAction::Open, LinkMenuAction::CopyPath]
+            );
+            panel.run_link_menu_action(inside.clone(), LinkMenuAction::CopyRelativePath, cx);
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("mockups/history-lr.html".to_string())
+        );
+        panel.update(cx, |panel, cx| {
+            panel.run_link_menu_action(url.clone(), LinkMenuAction::CopyPath, cx);
+            assert!(panel.link_menu.is_none(), "実行したら閉じる");
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("https://necoder.com".to_string())
+        );
+        let _ = std::fs::remove_file(settings_path);
+    }
     /// 回帰: ストリーミング中、直近の問いがまだ見えている間に transcript が上下へ揺れない
     /// （2026-09-17）。`scroll_to_end` 直後の `logical_scroll_top` は末尾の番兵値（= 項目数）で、
     /// これを読んだ固定プロンプトが「問いは上に隠れた」と誤判定して 1 フレームおきに出没し、
@@ -19451,6 +20931,42 @@ PYEOF"#;
             SlashInput::Inactive
         );
         assert!(names(cx).is_empty());
+        let _ = std::fs::remove_file(settings_path);
+    }
+
+    /// 長い下書きの末尾でも現在行だけで補完でき、置換位置は全文の byte 座標を保つ。
+    #[gpui::test]
+    fn mention_completion_preserves_multiline_offsets(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "mention-multiline-offsets");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            let prefix = "以前の説明。\n".repeat(1000);
+            panel.set_context_files(vec!["src/file.rs".into()], cx);
+            panel.composer.update(cx, |composer, cx| {
+                composer.set_plain_text(&format!("{prefix}見て ＠ｆｉｌ"), cx);
+            });
+            panel.refresh_mention_state(cx);
+            assert_eq!(
+                panel.mention.word,
+                Some((prefix.len() + "見て ".len(), "fil".into()))
+            );
+            assert_eq!(
+                panel.mention.candidates,
+                vec![SharedString::from("src/file.rs")]
+            );
+            panel.accept_mention(0, cx);
+            assert_eq!(
+                panel.composer.read(cx).plain_text(),
+                format!("{prefix}見て @src/file.rs ")
+            );
+            // 前の行に @ が残っていても、今の行の通常文では候補を出さない。
+            panel.composer.update(cx, |composer, cx| {
+                composer.set_plain_text("@file\n普通の入力", cx);
+            });
+            panel.refresh_mention_state(cx);
+            assert!(panel.mention.word.is_none());
+        });
         let _ = std::fs::remove_file(settings_path);
     }
 

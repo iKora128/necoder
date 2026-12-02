@@ -5,6 +5,348 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-11-26
+
+Two Windows crashes are fixed: opening a localhost link, and sending to a thread in a window with no project. Opening a remote folder as a project from a Windows client works again.
+
+### Fixed
+
+- **Opening a link on Windows**: opening a localhost link (or an HTML preview) could crash necoder with "RefCell already borrowed". WebView2 runs the Windows message loop while it is being created, and necoder created it while drawing, so other work ran in the middle of the draw. necoder now creates the WebView after the draw finishes.
+- **Sending to a thread in a window with no project** could crash necoder with "index out of bounds". The message tried to log against a Task that does not exist. It is now sent without the log.
+- **Remote SSH from Windows: "Open here as project"** failed because the Windows client joined remote paths with `\` (`/home/user\myproj`), which the Linux side reads as part of the name. Remote paths are now joined with `/` on Windows, including paths saved by earlier versions. Thanks to @sugimasav005 (#85).
+- **Dependencies**: updated `url` to 2.5.9 (RUSTSEC-2026-0592) and `cookie` to 0.18.3 (RUSTSEC-2026-0594).
+
+### 日本語
+
+Windows のクラッシュを 2 つ直しました（localhost のリンクを開いたとき・プロジェクトのない窓でスレッドに送信したとき）。Windows から、リモートのフォルダをプロジェクトとして開けるようにもなりました。
+
+### 修正
+
+- **Windows でリンクを開いたとき**: localhost のリンク（と HTML のプレビュー）を開くと「RefCell already borrowed」で落ちることがありました。WebView2 は作る間に Windows のメッセージループを回します。necoder は描画の途中で WebView を作っていたため、描画の途中に別の処理が割り込んでいました。描画が終わってから WebView を作るようにしました。
+- **プロジェクトを開いていない窓でスレッドに送信したとき**、「index out of bounds」で落ちることがありました。無い Task の記録に書き込もうとしていたためです。記録を書かずに送るようにしました。
+- **Windows からの Remote SSH で「ここをプロジェクトとして開く」**が失敗していました。Windows のクライアントがリモートのパスを `\` でつないでいて（`/home/user\myproj`）、Linux 側はそれを名前の一部として読んでいたためです。Windows でも `/` でつなぐようにしました（以前のバージョンが覚えたパスも直して送ります）。@sugimasav005 さん、ありがとうございました（#85）。
+- **依存**: `url` を 2.5.9（RUSTSEC-2026-0592）、`cookie` を 0.18.3（RUSTSEC-2026-0594）に上げました。
+
+## [0.1.40] - 2026-11-19
+
+Claude threads no longer stop when `CLAUDE_CODE_EXECUTABLE` points to a file that is gone, and the built-in Claude adapter follows the public registry again, so it brings a current Claude Code with it. You can also set the font size of your messages and of AI responses.
+
+### Added
+
+- **Font size of the conversation**: Settings › Appearance has two new steppers, "Your message font size (px)" and "AI response font size (px)", each from 8 to 32px. Open conversations pick up a change right away. The defaults are 15px for your messages and 13px for responses (they were fixed at 13.5px and 12.5px). Headings in a response scale with the response size.
+
+### Changed
+
+- **Threads icon in Chat**: the threads icon in the rail was dimmed and did nothing in Chat. It now takes you back to the Editor with the thread list open, so you can pick a thread with ↑↓ and press ⏎ to type.
+
+### Fixed
+
+- **Chat after 10 minutes idle**: typing into a chat whose agent had been stopped could fail with "ACP agent を起動できない: …/node: … No such file or directory". Node was there; the chat's folder was not. Chat removes an empty chat folder when it stops the agent and recreates it before sending, but starting the agent early when you begin typing skipped that step. Every way of starting a Chat agent now recreates the folder at the same path first.
+- **Codex threads resumed with another model**: reopening a Codex thread started Codex with its local default model and switched to the thread's model afterwards, which left a warning in the conversation that it had been resumed with a different model. necoder now starts Codex with the thread's model. Threads that use a connection, or have no model chosen, start as before.
+- **Claude threads when `CLAUDE_CODE_EXECUTABLE` points to a missing file**: every Claude thread failed to start with "Claude Code native binary not found at …" when this environment variable named a file that no longer exists (for example `~/.local/bin/claude`, which `claude update` from an npm install removes). necoder now ignores a path that does not exist and starts the Claude Code that comes with the adapter. The conversation says so once per app launch, and the log every time.
+- **Claude adapter version**: the built-in Claude agent stayed on claude-agent-acp 0.73.0 after the public registry started listing a native binary next to the npm package for it. necoder read that entry as "binary only" and fell back to its built-in version. Built-in agents now take the npm version from the registry even when the entry also lists a binary, so the adapter and the Claude Code it ships with follow the registry again.
+
+### 日本語
+
+`CLAUDE_CODE_EXECUTABLE` が無いファイルを指していても Claude のスレッドが止まらなくなりました。組み込みの Claude のアダプタもまた公開レジストリに追従し、新しい Claude Code を連れてきます。送信メッセージと AI の返答の文字サイズも設定できます。
+
+### 追加
+
+- **会話の文字サイズ**: 設定 › 外観に「送信メッセージの文字サイズ（px）」と「AIの返答の文字サイズ（px）」を足しました。8〜32px の範囲で別々に変えられ、開いている会話にもすぐ反映されます。既定は送信メッセージが 15px、返答が 13px です（これまでは 13.5px と 12.5px の固定でした）。返答の見出しは、返答の文字サイズに合わせて大きさが変わります。
+
+### 変更
+
+- **Chat でのスレッドのアイコン**: Chat ではレールのスレッドのアイコンが薄く、押しても何も起きませんでした。押すと Editor に戻ってスレッドの一覧が開き、↑↓ でスレッドを選んで ⏎ で入力欄へ移れます。
+
+### 修正
+
+- **10 分放置した後の Chat**: エージェントが止まったチャットに入力すると、「ACP agent を起動できない: …/node: … No such file or directory」で失敗することがありました。node はあり、無かったのはチャットのフォルダです。Chat はエージェントを止める時に空のフォルダを片付け、送信の前に作り直していましたが、入力を始めた時にエージェントを先に起こす道はそれを飛ばしていました。Chat のエージェントをどの道で起こす時も、先に同じパスでフォルダを作り直します。
+- **別のモデルで再開された Codex のスレッド**: Codex のスレッドを開き直すと、Codex はまず手元の既定のモデルで起き、あとからスレッドのモデルへ切り替わっていました。そのため「別のモデルで再開した」という警告が会話に残っていました。最初からスレッドのモデルで起こすようにしました。接続を使うスレッドと、モデルを選んでいないスレッドは今までどおりです。
+- **`CLAUDE_CODE_EXECUTABLE` が無いファイルを指している時の Claude のスレッド**: この環境変数が、もう無いファイル（例: npm で入れた側の `claude update` が消す `~/.local/bin/claude`）を指していると、Claude のスレッドがどれも「Claude Code native binary not found at …」で始まりませんでした。無いパスの指定は使わず、アダプタに同梱の Claude Code で起動します。会話にはアプリの起動ごとに 1 回、ログには毎回その旨を出します。
+- **Claude のアダプタの版**: 公開レジストリが Claude の項目に npm のパッケージと並べてネイティブのバイナリを載せるようになってから、組み込みの Claude は claude-agent-acp 0.73.0 のまま止まっていました。necoder がその項目を「バイナリだけ」と読み、組み込みの既定の版へ戻っていたためです。項目がバイナリも載せていても npm の版をレジストリから取るようにしたので、アダプタと同梱の Claude Code がまたレジストリに追従します。
+
+## [0.1.39] - 2026-11-12
+
+Chat can now show your Editor threads on the right, so you can follow them, approve, and reply without leaving Chat. Links in the conversation also get a right-click menu.
+
+### Added
+
+- **Editor threads in Chat**: an "Editor threads" list under the chat list shows the threads of every project, with the ones waiting for you first, then running, finished, and idle. Click one to open it on the right, in the same place as artifacts. It is the same agent panel as in the Editor: thread tabs, approval cards, and the message box all work there. `Open in Editor` takes the thread to its project, and ✕ or ⌘W closes the right side without closing the thread. Opening a file, diff, preview, or history from that thread switches to the project's Editor first. Clicking a toast about a thread while in Chat also opens it on the right.
+- **Right-click on links in the conversation**: file links offer Open / Reveal in Finder / Open with default app / Copy path / Copy relative path (only for files inside the project). URL links offer Open / Copy URL. Reveal in Finder and Open with default app are not shown for SSH projects.
+
+### Fixed
+
+- **Links while the agent is maximized**: clicking a file link or the `▣ Preview` chip while the AI panel was full screen opened the file behind the panel, so nothing seemed to happen. Full screen now closes first so the file is visible. Folders and files opened in another app keep full screen as it is.
+
+### 日本語
+
+Chat の右に Editor のスレッドを出せるようになりました。Chat を離れずに進みを見たり、承認したり、返事を打ったりできます。会話の中のリンクには右クリックのメニューが付きました。
+
+### 追加
+
+- **Chat で Editor のスレッドを開く**: チャットの一覧の下に「エディタのスレッド」を足しました。全プロジェクトのスレッドを、あなた待ち、動いている、終わった、待機の順に並べます。押すと、成果物と同じ右の場所にそのスレッドが開きます。中身は Editor の AI パネルと同じで、スレッドのタブも承認カードも入力欄もそこで使えます。`Editor で開く` でそのプロジェクトへ移り、✕ か ⌘W で右を閉じます（スレッドは閉じません）。右のスレッドからファイル・diff・プレビュー・履歴を開くと、先にそのプロジェクトの Editor へ移ります。Chat 中にスレッドのトーストを押した時も右で開きます。
+- **会話のリンクの右クリック**: ファイルのリンクでは、開く / Finder で表示 / 既定のアプリで開く / パスをコピー / 相対パスをコピー（プロジェクトの中のファイルだけ）を選べます。URL のリンクでは、開く / URL をコピーです。SSH 先のプロジェクトでは Finder と既定のアプリは出しません。
+
+### 修正
+
+- **AI を全画面にしている時のリンク**: 全画面のままファイルのリンクや `▣ プレビュー` を押すと、パネルの裏でファイルが開き、何も起きないように見えていました。先に全画面を解いてから開くようにしました。フォルダや別のアプリで開くファイルの時は、全画面のままにします。
+
+## [0.1.38] - 2026-11-09
+
+Chat keeps Gmail, Google Calendar, and your other connectors after it has been idle, and can now look things up on your Mac with a confirmation for each command.
+
+### Added
+
+- **Commands in Chat**: Claude and Codex can run commands to answer questions about this Mac, such as its OS version, network, or disk space, instead of asking you to paste output. Claude asks before every command, and Chat does not offer "allow from now on" for commands. Codex follows its own sandbox, as in the editor: in Read only it runs read-only commands without asking and asks for anything else. In Bypass / Full access, commands run without asking.
+
+### Fixed
+
+- **Connectors after idle**: Chat stops an unused agent after 10 minutes and starts it again on your next message. Claude Code fetches the connector list after it starts, so a message sent right away could see no connectors, and a failed fetch was never retried. Chat now starts the agent as soon as you begin typing, waits up to 3 seconds for the list before the first message, and, if no connector is available, restarts Claude and sends the same message again (up to twice). If that still fails, a line in the conversation says so.
+- **No more `/model fable` → `/model opus` in conversations**: Claude now starts on the thread's model. Before, it started on the model in `~/.claude/settings.json` and was switched back, and the switch was recorded every time the agent restarted. The model then told you that you had switched models.
+- **Summaries, titles, and commit messages**: one-shot generation now uses the official Claude Code install (`~/.local/bin/claude`) before the `claude` found first on `PATH`. An old npm install answered with "API Error: 404" and exit code 0, and that text was used as the result. Output that starts with "API Error:" is now treated as a failure.
+- **Agents at startup**: opening necoder no longer starts one agent per project in the rail. Only the panel you are looking at prepares a session, sessions that never receive a message are stopped after the idle time, and a blank thread no longer says its conversation could not be restored.
+- **Chrome tools in Chat**: Claude Code's Chrome integration no longer leaks into Chat when it is enabled in your Claude Code settings.
+
+### 日本語
+
+Chat はしばらく放置した後も Gmail・Google カレンダーなどのコネクタを使えるようになりました。また、この Mac のことを、コマンドごとに確認を取りながら自分で調べられるようになりました。
+
+### 追加
+
+- **Chat でのコマンド実行**: OS の版・ネットワーク・空き容量など、この Mac に関する質問に、Claude と Codex が自分でコマンドを走らせて答えます（出力を貼ってもらう往復がなくなります）。Claude は実行の前に毎回確認し、コマンドには「以後許可」を出しません。Codex はエディタと同じく自分の sandbox に従い、Read only では読むだけのコマンドを確認なしで走らせ、それ以外は確認します。Bypass / Full access では確認なしで走ります。
+
+### 修正
+
+- **放置した後のコネクタ**: Chat は使っていないエージェントを 10 分で止め、次の送信で起動し直します。Claude Code はコネクタの一覧を起動の後で取りに行くので、すぐ送るとコネクタが 1 つも見えず、取り損ねた一覧は取り直されませんでした。入力を始めた時点でエージェントを起こし、最初の送信は一覧が揃うまで最大 3 秒待ち、それでもコネクタが使えなければ Claude を起動し直して同じ内容を送り直します（2 回まで）。それでも繋がらない時は会話に一言出します。
+- **会話に `/model fable` → `/model opus` が積もらない**: Claude をスレッドのモデルで起動するようにしました。これまでは `~/.claude/settings.json` のモデルで起動してから戻していたため、起動し直すたびに切り替えが記録され、AI が「あなたがモデルを切り替えた」と説明していました。
+- **要約・題・コミットメッセージ**: 一発生成で、PATH で最初に見つかる `claude` より公式の置き場（`~/.local/bin/claude`）を先に使います。npm で入れた古い版が「API Error: 404」を終了コード 0 で返し、その文が結果として使われていました。「API Error:」で始まる出力は失敗として扱います。
+- **起動時のエージェント**: necoder を開いたときに、レールのプロジェクトの数だけエージェントを起動しなくなりました。セッションを先に張るのは見ているパネルだけで、1 度も送らなかったセッションもアイドル時間で止めます。白紙のスレッドに「会話を引き継げなかった」と出なくなりました。
+- **Chat に Chrome の道具が混ざらない**: Claude Code の設定で Chrome 連携を有効にしていても、Chat には入らなくなりました。
+
+## [0.1.37] - 2026-11-04
+
+Chat now supports Claude Code and Codex, connected services, and permission modes. This release also includes the sign-in and Google Antigravity changes prepared for v0.1.36, whose release was cancelled.
+
+### Added
+
+- **Codex in Chat**: choose Claude Code or Codex before starting a conversation. Chat remembers your AI and each AI's permission mode separately from the editor, and restores the original AI when reopening a conversation. Codex can read attached text files and create or edit artifacts without a shell.
+- **Connectors in Chat**: enable "Use connectors in Chat" in Settings › Connectors to use connected services and the MCP servers you enabled. It is off by default. The settings page lists Claude and ChatGPT connections separately, with service switches and per-tool Always allow, Ask, and Block settings. Codex app permissions apply to Chat; editor Codex app permissions are not managed here yet.
+- **Permission modes in Chat**: choose the modes advertised by your AI, including Auto or Bypass / Full access where available. Full access skips confirmation and the normal Chat write-scope checks. Claude's blocked tools were tested in Bypass; Codex's Full access connector behavior still needs end-to-end verification.
+- **Sign in from the thread**: when an agent advertises sign-in methods over ACP, a card above the composer lets you choose one and finish in your browser. After sign-in, the refused message is sent again.
+- **Google Antigravity**: add Google's ACP server from Settings › AI agents › Add agent. The server is downloaded and verified, and the sign-in card appears on first use. SSH hosts are not supported yet.
+
+### Changed
+
+- **Smoother threads list**: workspace frames are laid out only when visible, reducing redraw work with many threads open.
+- **Consistent counts**: workspace frames show thread totals; the All filter shows the overall total. The title-bar bell counts unread threads, and the Threads rail icon shows the same count when no thread is waiting for you.
+- **Mark all read** also clears unread thread state across workspaces and Chat. Threads waiting for an answer remain waiting.
+- **Slow agent startup**: the initial handshake now waits up to 60 seconds instead of 30.
+
+### Fixed
+
+- Long messages do less copying when updating @-mention completion, and hidden slash-command suggestions are not rebuilt on ordinary typing.
+- Tests and screenshot builds no longer play notification sounds from isolated settings. Normal application builds retain notification sounds.
+- "Authentication required" errors show the sign-in card instead of only a generic failure.
+
+### Known limitations
+
+- Codex Gmail access, draft creation, Auto review, and Full access connector blocking have not been verified end to end. Gmail was not connected in the test account.
+- Codex Chat currently reads text attachments; PDF text extraction is not supported.
+- Changes made without a permission request may not have a rollback checkpoint, including changes in Bypass / Full access.
+- Antigravity's real Google account sign-in has not been verified. The sign-in card and download flow were checked.
+
+### 日本語
+
+Chat で Claude Code と Codex を選び、コネクタと権限モードを使えるようにしました。公開処理を中止した v0.1.36 向けのログイン・Google Antigravity 対応も含めています。
+
+#### 追加
+
+- **Chat で Codex**: 会話を始める前に Claude Code / Codex を選べます。選んだ AI と AI ごとの権限モードは、エディタとは別に覚えます。履歴も元の AI で再開します。Codex はシェルを使わず、添付テキストの読み取りと成果物の作成・編集ができます。
+- **Chat のコネクタ**: 設定 › コネクタの「Chat でコネクタを使う」をオンにすると、接続済みサービスと有効にした MCP サーバを使えます。既定はオフです。Claude と ChatGPT の接続を別々に表示し、サービスのオン・オフと道具ごとの「常に許可／確認／ブロック」を設定できます。Codex のアプリ権限は Chat 用で、エディタの Codex への適用は未対応です。
+- **Chat の権限モード**: AI が提示したモードをそのまま選べます。対応する AI では Auto や Bypass / Full access も使えます。Full access では確認と通常の書き込み範囲の裁定を省きます。Claude の Bypass 中のブロックは確認済みですが、Codex の Full access 中のコネクタ制限は実機確認が残っています。
+- **スレッド内のログイン**: エージェントが ACP でログイン方法を示す場合、入力欄の上のカードから選べます。ブラウザでログイン後、断られた発話を送り直します。
+- **Google Antigravity**: 設定 › AI エージェント › エージェントを追加から、Google の ACP サーバをダウンロード・検証して使えます。初回はログインカードを表示します。SSH 先は未対応です。
+
+#### 変更・修正
+
+- スレッド一覧は見えている枠だけを計算し、スレッドが多い時の描画を軽くしました。
+- 枠と「すべて」にスレッド総数を表示します。ベルは未確認スレッドの本数になり、あなた待ちがなければレールにも同じ本数を表示します。
+- 「すべて既読」で全ワークスペースと Chat の未確認も消します。あなた待ちは残します。
+- 長文入力時の @ 補完のコピーを減らし、通常入力で非表示の / 補完を組み立てないようにしました。
+- 試験・スクリーンショット撮影で、本物の通知音を鳴らさないようにしました。通常のアプリの通知音は引き続き使えます。
+- エージェントの初回起動は 60 秒まで待ちます。「Authentication required」はログインのカードで案内します。
+
+#### 未確認・制限
+
+- Codex の Gmail 読み取り・下書き・Auto review・Full access 中のコネクタのブロックは、通しで未確認です。検証用アカウントには Gmail が接続されていませんでした。
+- Codex の添付読み取りは現在テキストのみです。PDF の内容抽出は未対応です。
+- Bypass / Full access など、許可の確認を経由しない変更は巻き戻し用の記録が残らない場合があります。
+- Antigravity はダウンロードとカード表示まで確認済みです。本物の Google アカウントでのログインは未確認です。
+
+## [0.1.36] - 2026-11-04
+
+This release lets agents ask you to sign in right in the thread, and makes Google Antigravity usable when you add it from the agent list.
+
+### Added
+
+- **Sign in from the thread**: when an agent needs a sign-in and offers its methods over ACP (Agent Client Protocol), a card above the composer lists them. Pick one and finish in your browser. Once it succeeds, the message that was refused is sent again. This works for any agent that advertises sign-in methods, including ones you added yourself
+- **Google Antigravity**: add it from Settings, AI agents, Add agent. necoder downloads Google's ACP server, verifies it, and shows the sign-in card on first use. It does not run on SSH hosts yet. For a Gemini API key, set `GEMINI_API_KEY` in the agent's environment, then choose "Gemini API key"
+
+### Changed
+
+- **More time for a slow first start**: an agent now has 60 seconds instead of 30 to answer when it starts. Antigravity took 25 seconds on its first run on an Apple Silicon Mac
+
+### Fixed
+
+- **"Authentication required" is treated as a sign-in problem**: this error used to appear as a general failure, without the sign-in card
+
+### 日本語
+
+エージェントがログインを求めた時に、スレッドの中でログインできるようにしました。エージェントの一覧から足した Google Antigravity も、これで使えます。
+
+#### 追加
+
+- **スレッドの中でログイン**: エージェントが ACP でログインの方法を示している時は、入力欄の上のカードに方法が並びます。選んでブラウザで済ませると、断られていた発話を送り直します。自分で足したエージェントでも、方法を示していれば同じように動きます
+- **Google Antigravity**: 設定の AI エージェントにある「エージェントを追加」から足せます。最初に使う時に Google の ACP サーバーをダウンロードして検証し、ログインのカードを出します。SSH 先ではまだ動きません。Gemini の API キーを使う時は、エージェントの環境変数に `GEMINI_API_KEY` を入れてから「Gemini API key」を選んでください
+
+#### 変更
+
+- **遅い初回起動を待つ**: エージェントの起動を待つ上限を 30 秒から 60 秒に延ばしました。Apple Silicon の Mac で、Antigravity の初回起動に 25 秒かかったためです
+
+#### 修正
+
+- **「Authentication required」をログインの問題として扱う**: これまでは一般のエラーとして表示され、ログインのカードが出ませんでした
+
+## [0.1.35] - 2026-11-03
+
+This release makes it clear which threads still need you when several agents run side by side. A thread that finished while you were away now stays marked until you see it, the same counts appear in Editor and Fleet, and notifications clear themselves once you view the thread.
+
+### Added
+
+- **Know what still needs you**: threads now have four clear states: waiting for you, unread, working, and read. Tabs and thread rows show them with a tinted surface and a colored line, so you no longer have to remember dot shapes. A thread that finishes while you are not looking stays unread, even when it is the open tab of a background project, and it stays unread after a restart.
+- **Counts that work in Editor and Fleet**: a red badge counts threads waiting for you on the rail and in the status bar. A white dot means something is unread. ⌘⇧U or a click on the status bar goes to the next thread to check.
+
+### Changed
+
+- **Threads list**: the list now shows only threads, with a colored frame around each workspace and a "To check" filter. The file tree under it and the legend are gone. The rail icon is now an inbox. After clicking a row, ↑ and ↓ switch threads across workspaces, Return moves to the message box, and Esc goes back to your work.
+- **Status bar**: the rotating thread name is replaced by a fixed summary.
+- **Notifications clear themselves**: viewing a thread marks its notifications as read and removes them from the system notification center where the OS allows it. The bell shows a dot instead of a count.
+
+### 日本語
+
+複数のエージェントを並走させている時に、どのスレッドが自分を待っているかを分かるようにしました。離れている間に終わったスレッドは見るまで印が残り、Editor と Fleet で同じ件数を出し、通知はスレッドを見ると自動で消えます。
+
+#### 追加
+
+- **自分を待っているものが分かるように**: スレッドの状態を、あなた待ち、未確認、生成中、確認済みの 4 つに揃えました。タブと行の面と線で見せるので、ドットの形を覚える必要はありません。見ていない間に終わったスレッドは、裏のプロジェクトで開いたままのタブでも未確認になり、再起動しても残ります。
+- **Editor でも Fleet でも同じ件数**: レールと下部バーの赤い丸であなた待ちを数え、白い点で未確認を知らせます。⌘⇧U か下部バーを押すと、次の確認待ちへ移動します。
+
+#### 変更
+
+- **スレッド一覧**: スレッドだけを出すようにしました。ワークスペースごとに色の枠で囲み、「確認待ち」で絞り込めます。下にあったファイルツリーと凡例はなくしました。レールのアイコンは受信箱になりました。行を押した後は ↑↓ でワークスペースをまたいでスレッドを切り替えられ、⏎ で入力欄へ、Esc で作業面へ戻ります。
+- **下部バー**: スレッド名の入れ替え表示をやめ、固定の集計にしました。
+- **通知は見たら消える**: スレッドを見ると通知が既読になり、OS が許せば通知センターからも取り下げます。ベルは件数ではなく点で知らせます。
+
+## [0.1.34] - 2026-11-02
+
+This release fixes Codex threads that failed when necoder updated the Codex adapter, and adds ⌘T for a new thread in the Agent tab. It is delivered through auto-update.
+
+### Fixed
+
+- **Codex stopping with "The agent exited right after starting (Exit code 0)"**: necoder keeps its own copy of each agent's adapter and replaces it when a new version comes out. After installing a new version it deleted the old one, even when a thread was still starting or running from it. The Codex adapter keeps using files in its own folder after it starts (it launches Codex and tools such as `rg` from there), so a Codex thread that was starting at that moment exited at once. necoder now marks the adapter version a running thread uses and deletes only versions that no thread is using. Versions left behind are removed about 12 seconds after the next launch. This applies to every adapter necoder installs, including Claude Code.
+- **Switching a new thread to another agent**: when you picked Codex for a thread that had already started connecting to Claude Code, late messages from the Claude Code process could still reach the thread. They replaced the Codex model list with Claude's (the model showed "opus"), saved Claude's conversation ID on the thread, and could end the turn you had just sent with an error from that process. A thread now receives messages only from the agent session it is currently using.
+- **Turning an agent on**: after you turned an agent on under Settings › AI Agents, the model and mode pills of the thread you were looking at stayed empty until you sent a message. The thread now connects right away and fills them in.
+
+### Added
+
+- **⌘T for a new thread in the Agent tab** (Ctrl+T on Windows and Linux): it pairs with ⌘W, which closes the current thread, as in the terminal. It also works while you are typing in the message box, where ⌘T used to open workspace symbol search.
+
+### Changed
+
+- **Shortcuts shown in the command palette**: the palette now shows the shortcut that works anywhere. "New thread" shows ⌘⇧A instead of ⌘T, which only works in the Agent tab, and "Control: next item" shows ⌘⇧U instead of ⏎, which only works in the Fleet list.
+
+### 日本語
+
+necoder が Codex の adapter を更新した時に Codex のスレッドが失敗していた問題を直し、Agent タブに ⌘T（新しいスレッド）を足した版です。自動更新で配信します。
+
+#### 修正
+
+- **Codex が「エージェントが起動直後に終了しました（終了コード 0）」で止まる**：necoder は各エージェントの adapter を自分で持ち、新しい版が出ると入れ替えます。入れ替えた後、前の版をすぐ消していました。その版でスレッドが起動途中や会話中でも消していました。Codex の adapter は起動後も自分のフォルダのファイルを使います（Codex 本体や `rg` などの道具をそこから起こします）。そのため、ちょうど起動中だった Codex のスレッドがすぐ終了していました。いまは、動いているスレッドが使う版に印を付け、どのスレッドも使っていない版だけを消します。残った版は、次の起動から 12 秒ほどで消します。Claude Code を含め、necoder が入れる adapter すべてに効きます。
+- **新しいスレッドのエージェントを替えた時**：Claude Code に繋ぎ始めていたスレッドで Codex を選ぶと、Claude Code のプロセスが遅れて送る知らせがそのスレッドに届くことがありました。Codex のモデル一覧が Claude のものに置き換わり（モデルが「opus」になる）、Claude の会話 ID がスレッドに保存されました。送ったばかりのターンが、そのプロセスのエラーで終わることもありました。いまは、スレッドが今使っているセッションの知らせだけを受け取ります。
+- **エージェントをオンにした時**：設定 › AI エージェント でエージェントをオンにしても、見ているスレッドのモデルやモードのピルは、送信するまで空のままでした。いまはすぐに繋ぎ、ピルを埋めます。
+
+#### 追加
+
+- **Agent タブで ⌘T = 新しいスレッド**（Windows と Linux は Ctrl+T）：ターミナルと同じく、いまのスレッドを閉じる ⌘W と対になります。入力欄で書いている途中でも効きます。これまで入力欄の ⌘T はワークスペースのシンボル検索を開いていました。
+
+#### 変更
+
+- **コマンドパレットに出すショートカット**：どこでも効くショートカットを出すようにしました。「新しいスレッド」は Agent タブの中でしか効かない ⌘T ではなく ⌘⇧A を出します。「管制: 次の要対応へ」は Fleet の一覧の中でしか効かない ⏎ ではなく ⌘⇧U を出します。
+
+## [0.1.33] - 2026-11-01
+
+This release fixes Remote SSH to hosts you have never connected to before. It is delivered through auto-update.
+
+### Fixed
+
+- **Remote SSH to a new host**: connecting to a host listed in `~/.ssh/config` could fail with "Host key verification failed" when it had never been connected before. On a first connection OpenSSH asks whether to trust the host, and necoder showed that question in the same masked box as a password, so it was easy to close without noticing what it was. necoder now shows a separate dialog with the host, the key type and fingerprint, and **Cancel** / **Connect** buttons (Enter connects, Escape cancels). After you connect, the host is saved to `known_hosts` and you are not asked again. Other yes/no questions from OpenSSH show its own text with **Yes** / **No**.
+
+### Security
+
+- **Dependency advisories**: updated `pulldown-cmark` to 0.13.6 (RUSTSEC-2026-0414) and `spin` to 0.10.1 (the previous version was yanked). The local database no longer builds its unused full-text search component, which brought in `zstd` versions with RUSTSEC-2026-0391, -0398, -0403 and -0410. necoder searches its database without it, so nothing changes in use.
+
+### 日本語
+
+一度も繋いだことのないホストへの Remote SSH を直した版です。自動更新で配信します。
+
+#### 修正
+
+- **新しいホストへの Remote SSH**：`~/.ssh/config` に書いたホストでも、初めて繋ぐ時に「Host key verification failed」で失敗することがありました。OpenSSH は初回にこのホストを信用するかを訊きます。necoder はその問いをパスワードと同じ伏せ字の入力欄に出していたため、何を訊かれているか分からないまま閉じてしまいがちでした。この問いを専用の確認画面に分け、接続先・鍵の種類・フィンガープリントと「やめる」「接続する」のボタンを出すようにしました（Enter で接続、Escape でやめる）。接続すると `known_hosts` に記録され、次からは訊かれません。ほかの yes/no の問いは、OpenSSH の文をそのまま出して「はい」「いいえ」で答えられます。
+
+#### セキュリティ
+
+- **依存ライブラリの勧告**：`pulldown-cmark` を 0.13.6 に（RUSTSEC-2026-0414）、`spin` を 0.10.1 に上げました（前の版は取り下げられていました）。手元のデータベースの全文検索の部品は使っていないので、組み込むのをやめました。この部品が引いていた `zstd` に RUSTSEC-2026-0391・0398・0403・0410 が出ていました。necoder の検索はこの部品を使っていないため、使い勝手は変わりません。
+
+## [0.1.32] - 2026-10-22
+
+This release brings Remote SSH to Windows and keeps remote terminals and processes running through connection drops. It is delivered through auto-update.
+
+### Added
+
+- **Remote SSH on Windows** (#79): opening an `ssh://` project from Windows now works, including the file tree, search, terminals, language servers, agents, port forwarding and `ne`. Before, it failed right away with "SSH control directory を作れない: /tmp/…". The Windows installer and zip now include the Linux server that necoder places on the host.
+
+### Changed
+
+- **Remote SSH uses one connection**: necoder now opens a single `ssh` per host and carries terminals, language servers, agents and forwarded ports inside it, instead of starting a separate `ssh` for each one on top of OpenSSH's ControlMaster. You are asked for a password or passphrase once per connection, including the first time the server is installed on the host.
+- **Terminals and agents on a remote host survive a dropped connection**: when the laptop sleeps or the VPN drops, the shell, language servers and agents keep running on the host. When necoder reconnects, the terminal shows what happened in the meantime and anything you typed while disconnected is delivered. The host stops them after 10 minutes without necoder.
+- **Faster Remote SSH**: each request now leaves in one write. Split writes could wait about 40 ms per round trip for TCP acknowledgements; a round trip to a nearby host now takes about 2 ms.
+
+### Fixed
+
+- **Reopening a remote project waited on the network**: when necoder restored a remote project, it asked Git on the host for the branch and HEAD while the window was busy. This now happens in the background.
+- **Docker Remote SSH verification**: the test script can build the Linux server with its current dependencies when no cached server is available.
+- **Windows download link**: the website's Windows download button now points to the installer.
+
+### 日本語
+
+Windows から Remote SSH を使えるようにし、接続が切れても接続先のターミナルやプロセスが動き続けるようにした版です。自動更新で配信します。
+
+#### 追加
+
+- **Windows から Remote SSH**（#79）：Windows で `ssh://` のプロジェクトを開けるようにしました。ファイルの一覧・検索・ターミナル・言語サーバー・エージェント・ポートの転送・`ne` が使えます。これまでは「SSH control directory を作れない: /tmp/…」ですぐ失敗していました。Windows のインストーラと zip に、necoder が接続先に置く Linux 用のサーバーを入れました。
+
+#### 変更
+
+- **Remote SSH の接続を 1 本に**：接続先ごとに `ssh` を 1 つだけ起こし、ターミナル・言語サーバー・エージェント・ポートの転送をその中に通すようにしました。これまでは OpenSSH の ControlMaster の上で、それぞれ別の `ssh` を起こしていました。パスワードやパスフレーズを訊かれるのは接続のたびに 1 回です（接続先に初めてサーバーを置く時も 1 回）。
+- **接続が切れても、接続先のターミナルとエージェントは止まりません**：ノートパソコンのスリープや VPN の切断のあいだも、シェル・言語サーバー・エージェントは接続先で動き続けます。繋ぎ直すと、そのあいだの出力がターミナルに出て、切れているあいだに打った分も届きます。necoder が 10 分繋がらなければ、接続先で止めます。
+- **Remote SSH を速く**：1 つの要求を 1 回の書き込みで送るようにしました。分けて書くと、TCP の確認応答を待って 1 往復ごとに約 40ms 止まることがありました。近い接続先との 1 往復は約 2ms です。
+
+#### 修正
+
+- **リモートのプロジェクトを開き直す時に、ネットワークを待っていた**：前回の続きでリモートのプロジェクトを開く時、接続先の Git にブランチと HEAD を訊くあいだ窓が止まっていました。裏で訊くようにしました。
+- **Docker での Remote SSH 検証**：サーバーのキャッシュが無い時も、現在の依存を含む Linux 用サーバーを検証スクリプトからビルドできるようにしました。
+- **Windows のダウンロードリンク**：Web サイトの Windows ダウンロードボタンからインストーラを取得できるようにしました。
+
 ## [0.1.31] - 2026-10-20
 
 This release makes the first start much easier, especially on Windows. A three-step guide takes you from launch to a ready AI thread, AI agents install and sign in with one button, and Windows gets an installer. It is delivered through auto-update.

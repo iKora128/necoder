@@ -378,6 +378,7 @@ impl Workspace {
             // レールにフォーカスがある間は着地先へ飛ばさない。飛ばすと 1 回目の ↑ でエディタへ抜け、
             // 2 回目の ↑ がキャレット移動になって連打できなくなる（2026-09-12）。
             || self.chrome.rail_focus.is_focused(window)
+            || self.chrome.threads_focus.is_focused(window)
             || self.focus_handle.is_focused(window)
     }
 
@@ -424,6 +425,7 @@ impl Workspace {
         }
         self.refresh_git_status(cx);
         self.update_agent_destination(cx);
+        self.sync_agent_on_screen(cx);
         if self.session()._watch.is_none() {
             self.start_watcher(cx);
         }
@@ -434,6 +436,27 @@ impl Workspace {
         }
         // remote の接続状態の購読（冪等・I/O 無し）。レールの並びが変わっても取りこぼさない。
         self.ensure_connection_pumps(cx);
+    }
+
+    /// どのパネルを人が見ているかを配る。先張りは見ているパネルだけに許す（レールのプロジェクト
+    /// 全部で起動時にエージェントを立てない）。Fleet の他のセルは見えていても送信で立てる。
+    pub(crate) fn sync_agent_on_screen(&self, cx: &mut Context<Self>) {
+        let chat_active = self.project_sessions.chat_active;
+        let active = self.project_sessions.active;
+        // Chat の右で開いている Editor のスレッドも見えている。
+        let peek = self.chrome.chat_peek.as_ref().filter(|_| chat_active);
+        for (index, session) in self.project_sessions.sessions.iter().enumerate() {
+            let project_on_screen = !chat_active && index == active;
+            for panel in &session.fleet_agents {
+                let on_screen = project_on_screen || peek == Some(panel);
+                panel.update(cx, |panel, cx| panel.set_on_screen(on_screen, cx));
+            }
+        }
+        if let Some(chat) = &self.project_sessions.chat {
+            for panel in &chat.fleet_agents {
+                panel.update(cx, |panel, cx| panel.set_on_screen(chat_active, cx));
+            }
+        }
     }
 
     /// Agent パネルの宛先チップにアクティブプロジェクト名・ブランチを反映する。

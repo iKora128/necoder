@@ -737,7 +737,7 @@ impl Workspace {
             } else {
                 cx.new(|cx| AgentPanel::new(theme.clone(), cx))
             };
-            // remote の `terminal_launch` は ControlMaster を起こす＝接続そのもの。復元では
+            // remote の端末は接続を待って開く。復元では
             // ここで待たず、繋がってから `hydrate_restored_projects` が `reset_launch` で入れ直す。
             let defer_terminal = restored_indexes.contains(&index)
                 && projects
@@ -810,7 +810,7 @@ impl Workspace {
                 repository: RepositoryController {
                     status: HashMap::new(),
                     refresh_generation: 0,
-                task_files: Vec::new(),
+                    task_files: Vec::new(),
                 },
                 git_panel,
                 review: Some(review),
@@ -879,6 +879,10 @@ impl Workspace {
                 chat_shown: None,
                 chat_accent: None,
                 chat_restore: None,
+                chat_peek: None,
+                chat_peek_active: false,
+                pending_chat_peek_handoff: None,
+                chat_editor_threads_collapsed: false,
                 chat_touched: Vec::new(),
                 pending_chat_mode: false,
                 fleet_cells: Vec::new(),
@@ -932,8 +936,6 @@ impl Workspace {
                     _ => GraphView::Hub,
                 },
                 fleet_clock: false,
-                rollup_index: 0,
-                rollup_ticker: false,
                 show_settings: std::env::var_os("NECODER_SETTINGS").is_some()
                     || (!settings::get(cx).onboarded
                         && !(cfg!(debug_assertions)
@@ -959,8 +961,13 @@ impl Workspace {
                 should_move_window: false,
                 rail_drag: None,
                 rail_focus: cx.focus_handle(),
+                threads_focus: cx.focus_handle(),
+                herd_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+                herd_list_shape: Default::default(),
+                herd_current_row_bounds: Default::default(),
                 control_focus: cx.focus_handle(),
                 herd_solo_expanded: true,
+                herd_to_check: false,
                 task_renaming: None,
                 terminal_renaming: None,
                 floating_terminal: None,
@@ -1132,6 +1139,8 @@ impl Workspace {
                 });
             }
         }
+        // 宛先を入れると先張りが予約されるので、その前に「見ているのは active だけ」と伝える。
+        workspace.sync_agent_on_screen(cx);
         // Fleet は全 Task の composer を同時に操作できるので、active だけでなく全 session の宛先を設定。
         for index in 0..workspace.project_sessions.projects.len() {
             workspace.update_agent_destination_for(index, cx);
@@ -1251,19 +1260,22 @@ impl Workspace {
             let ignore_path = root.join(".gitignore");
             let probe_root = root.clone();
             cx.spawn(async move |workspace, cx| {
-                let (reachable, contents) = cx
+                let (reachable, contents, git) = cx
                     .background_executor()
                     .spawn(async move {
                         // 1 手目が実際の接続になる。ここで繋がらなければ以降は触らない
                         // （繋がらない host を UI スレッドから触ると、そこで再接続を待つ）。
                         if host.metadata(&probe_root).is_err() {
-                            return (false, None);
+                            return (false, None, None);
                         }
                         let contents = host
                             .read_file(&ignore_path)
                             .ok()
                             .and_then(|content| String::from_utf8(content.bytes).ok());
-                        (true, contents)
+                        // git に聞く項目（repository_id / HEAD / task ブランチ）もここで読む
+                        // （git は接続先で走る＝往復するので UI スレッドに載せない）。
+                        let git = WorktreeGitFacts::read(host.as_ref(), &probe_root, None);
+                        (true, contents, Some(git))
                     })
                     .await;
                 let _ = workspace.update(cx, |workspace, cx| {
@@ -1286,8 +1298,10 @@ impl Workspace {
                     if let Some(contents) = contents {
                         slot.worktree.set_ignore_source(&contents);
                     }
-                    // git に聞く項目（repository_id / HEAD / task ブランチ）をここで確定させる。
-                    slot.task_space = TaskSpace::for_worktree(&slot.worktree, None);
+                    // git に聞いた項目（repository_id / HEAD / task ブランチ）をここで確定させる。
+                    if let Some(git) = git {
+                        slot.task_space = TaskSpace::from_git_facts(&slot.worktree, git);
+                    }
                     // 端末の起動先も入れ直す（構築時は空で置いてある）。
                     let launch = Self::terminal_launch_for(Some(slot));
                     if let Some(session) = workspace.project_sessions.sessions.get(index) {
@@ -1458,7 +1472,11 @@ impl Workspace {
         // タブ列ごと入れ替わる（レール/ブランチ切替）ので ⌘F バー・hover は畳む。
         self.dismiss_buffer_search(cx);
         self.close_hover(cx);
-        let rail_had_focus = self.chrome.rail_focus.is_focused(window);
+        // レールとスレッド一覧は、タブの復元でキーの宛先を奪われない。
+        let chrome_focus = [&self.chrome.rail_focus, &self.chrome.threads_focus]
+            .into_iter()
+            .find(|handle| handle.is_focused(window))
+            .cloned();
         // ピン留めは開き終えてから戻す（1 枚開くたびに `sync_active_slot` が slot を今のタブ列で
         // 書き直すので、先に控えておく）。
         let (files, active_file, pinned) = match self.active_slot() {
@@ -1508,7 +1526,7 @@ impl Workspace {
             self.select_tab(first_file + active_file, window, cx);
         }
         self.restore_tab_pins(&pinned);
-        self.restore_rail_focus_after_tabs(rail_had_focus, window, cx);
+        self.restore_chrome_focus_after_tabs(chrome_focus, window, cx);
     }
 
     /// タブ復元（`open_slot_files`）は**キーの宛先を変えない**。
@@ -1518,16 +1536,15 @@ impl Workspace {
     /// 最中にこれが起きると、その瞬間からキーがレールへ来なくなる＝「連打していたら急に止まる」。
     /// 復元が走るのはその session の初回表示だけなので、**特定のプロジェクトを跨いだ時だけ止まる**
     /// という見え方になる（2026-09-19 本人報告）。宛先がレールだったなら復元後に戻す。
-    fn restore_rail_focus_after_tabs(
+    fn restore_chrome_focus_after_tabs(
         &mut self,
-        rail_had_focus: bool,
+        chrome_focus: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !rail_had_focus {
+        let Some(handle) = chrome_focus else {
             return;
-        }
-        let handle = self.chrome.rail_focus.clone();
+        };
         window.focus(&handle, cx);
         // GPUI のフォーカスだけでは足りない。復元したタブが HTML プレビューだと OS の
         // キーボードフォーカスが WKWebView にあり、素の ↑/↓ はページのスクロールに食われて
@@ -1592,7 +1609,13 @@ impl Workspace {
                 if !still_same {
                     return;
                 }
-                let rail_had_focus = workspace.chrome.rail_focus.is_focused(window);
+                let chrome_focus = [
+                    &workspace.chrome.rail_focus,
+                    &workspace.chrome.threads_focus,
+                ]
+                .into_iter()
+                .find(|handle| handle.is_focused(window))
+                .cloned();
                 let first_file = workspace.tabs.len();
                 for tab in loaded {
                     match tab {
@@ -1606,7 +1629,7 @@ impl Workspace {
                     workspace.select_tab(first_file + active_file, window, cx);
                 }
                 workspace.restore_tab_pins(&pinned);
-                workspace.restore_rail_focus_after_tabs(rail_had_focus, window, cx);
+                workspace.restore_chrome_focus_after_tabs(chrome_focus, window, cx);
             });
         })
         .detach();
@@ -1689,10 +1712,16 @@ impl Workspace {
                         if *kind == StatusKind::Untracked
                             && !task_files.iter().any(|file| &file.path == path)
                         {
-                            let size = host.metadata(path).map_or(u64::MAX, |metadata| metadata.len);
-                            let added = if size <= project::review::MAX_TEXT_BYTES as u64 && size <= count_budget {
+                            let size = host
+                                .metadata(path)
+                                .map_or(u64::MAX, |metadata| metadata.len);
+                            let added = if size <= project::review::MAX_TEXT_BYTES as u64
+                                && size <= count_budget
+                            {
                                 count_budget -= size;
-                                host.read_file(path).map_or(0, |content| project::review::untracked_line_count(&content.bytes))
+                                host.read_file(path).map_or(0, |content| {
+                                    project::review::untracked_line_count(&content.bytes)
+                                })
                             } else {
                                 0
                             };

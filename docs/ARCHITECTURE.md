@@ -195,6 +195,14 @@ event enum は将来共通 Dock API へ adapter を移すための契約で、�
 - **レジストリ** = ACP プロジェクトの公開 CDN（ベンダー中立）。起動時はキャッシュだけ読み、
   ネットワークは起動 12 秒後に背景で後追い（1 時間スロットル）。**走行中のスレッドには適用しない**
 - **組み込みカタログ** = `const AGENTS`。necoder が検証した既定値で、オフライン・未登録時の土台
+- **組み込みがレジストリから取るのは npm の版だけ**（`RegistryAgent::npm`）。項目が binary も載せていても
+  npm の版を取る（binary / uvx の配備は足したエージェントだけ）。binary を先に選ぶ `launch()` で判断すると、
+  項目に binary が足された時から組み込みの既定の版に戻ったままになる（claude-acp が 0.73.0 で止まって
+  いた・2026-11-19）。解決・掃除（`sweep_stale_adapters`）・設定の版の表示（`builtin_registry_npm`）が同じ見方
+- **`CLAUDE_CODE_EXECUTABLE` が無いファイルを指していたら使わない**（`ignore_missing_claude_executable`・
+  このマシンで起こす時だけ）。空の値にして渡す＝アダプタに同梱の Claude Code で起きる。指定を渡したままだと
+  `session/new` / `session/load` が「native binary not found」で全部落ちる。ログには毎回、会話にはアプリの
+  起動ごとに 1 回知らせる
 - npm 指定は**完全一致ピンにしない**（`pkg@0.0.0 - X` の上限範囲）。npm の `min-release-age` 環境で
   公開直後の版が入らなくなるため。詳細と Zed 比較の境界は `docs/research/acp-agent-registry-notes.md`
 
@@ -223,7 +231,13 @@ manifest の名前・版・`bin` を確かめてから rename で公開し、以
   重ならないようにずらす（`名前 (id)`）。引く時は表示名 → id の順（名前を後から変えても前のスレッドが
   相手を見失わない）。`enabled_agents` / `agent_config_defaults` は id で引く
 - 組み込みと足した物を 1 つの型で扱う入口は `acp_client::Agent`（`Builtin(&AgentKind)` / `Custom`）。
-  oneshot（題名づけ）・再ログインの案内・レジストリの版の解決・ログインの確かめは組み込みだけ
+  oneshot（題名づけ）・再ログインの案内（コマンドの提示）・レジストリの版の解決・ログインの確かめは組み込みだけ
+- **ACP のログイン**（`authenticate`）は組み込み・足した物を問わない。`session/new`・`session/load`・`session/prompt` が
+  `-32000 auth_required` を返し、`initialize` の `authMethods` が空でなければ、`AgentEvent::AuthRequired` で方式を UI へ渡して
+  `SessionCommand::Authenticate` を待つ（`SessionPreferences::login_prompt`。パネルだけが立てる）。ログインは**同じ接続**で行い、
+  通ったら開き直す（load は 1 回だけ読み直す＝会話を失わない）。待つ間の prompt は捨てて `AuthRequired` で UI へ返す。URL は
+  エージェントの標準エラーから拾い、画面にだけ出す（保存しない・necoder は開かない）。`terminal` / `env_var` 型は未対応
+  （`clientCapabilities.auth` で受けると言っていないので広告されない）
 - 起動は書いたコマンドをそのまま組む（PATH で探し、無ければ書いたまま渡す＝起動の失敗として原因が見える）。
   リモートは探索をリモートに任せる
 
@@ -318,6 +332,10 @@ composer 下のピルは最初の送信まで空で押せない（0.1.14 の実�
 
 そこで **先張り（prewarm）**: `AgentPanel::schedule_prewarm` が、宛先が決まった時・復元直後・
 タブ切替・新規タブ・agent 切替で、**アクティブなスレッド 1 本だけ**のセッションを 500ms 後に立てる。
+ただし対象は**人が見ている session のパネルだけ**で、Workspace が `Workspace::sync_agent_on_screen` で
+`AgentPanel::set_on_screen` を配る（起動・プロジェクト切替・Chat の出入り）。パネルはプロジェクトごとに
+1 枚あるので、これが無いと**レールのプロジェクト数だけ**起動時にエージェントが立つ（2026-11-04 実測:
+13 プロジェクトで 13 本が同時に `--resume`）。Fleet で active 以外のセルは先張りせず、送信で立てる。
 
 - **1 枚だけ**なのは necoder が「スレッド 1 本 = エージェントのプロセス 1 本」だから。Zed は
   `AgentConnectionStore` で **agent ごとに 1 接続を共有**するので画面を開いた分だけ繋いでよいが、
@@ -330,11 +348,19 @@ composer 下のピルは最初の送信まで空で押せない（0.1.14 の実�
   `AgentPanel::catalog` に agent 別で控え、**まだセッションの無いタブのピル**もそこから選択肢と
   表示名を出す。そこで選んだ value_id は sticky に載り、次に開くセッションへ
   `SessionPreferences` で渡る（＝先に選んでから送れる）
+- **Claude はスレッドのモデルで起こす**（`launch_model_env`・環境変数 `ANTHROPIC_MODEL`）。
+  `session/set_config_option` だけだと、Claude Code は `~/.claude/settings.json` の `model`（例
+  `fable[1m]`）で起き、`session/load` でアダプタがそのモデルへ切り替えてから necoder が戻す。この往復が
+  会話に `/model fable` → `/model opus` と記録され、起こし直すたびに積もり、モデルが「ユーザーが
+  切り替えた」と読んでいた（2026-11-09）。接続（別の宛先）を渡すセッションには付けない
 - **抱える数に上限**（`MAX_IDLE_PREWARMED_SESSIONS` = 2）: 先張りしたまま 1 度も送っていない
   セッションは 2 本までで、超えたら古い順に畳む（送信路を捨てるだけ＝`HostProcess` の drop で
   プロセスも落ちる。`session_serial = 0` に戻して「意図して畳んだ」と印を付け、切断バナーを
-  出さない）。実測（2026-09-11）: 未送信のセッションは adapter + 子で **~16MB**、使うと ~46MB、
-  会話が育つと ~244MB。だから「見ただけのタブ」の分だけを刈る。畳んでもピルは在庫から出続ける
+  出さない）。だから「見ただけのタブ」の分だけを刈る。畳んでもピルは在庫から出続ける。実測
+  （2026-11-04・`footprint`）: 未送信でも 1 本 **~390MB**（claude 208 + adapter 65 + MCP 1 個につき
+  `npm exec` 67 + 本体 48）。RSS は圧縮・退避された分が消えて見えるので、ここの見積もりには使わない
+- **回収は idle の弁と共通**（`idle.rs`）: ターン終了に加えて **セッションが立った時**も見回りを予約する。
+  ターン終了だけだと、先張りしたまま 1 度も送らなかったセッションは見回りが来ず、永久に残る
 - **定期ポーリングはしない**。一覧の変化はセッション中に `ConfigOptionUpdate` で push される
 - `settings.agent_prewarm`（既定 on）で off にできる＝ idle メモリを優先する選択肢を残す
 
@@ -459,6 +485,7 @@ project 層から**外してから**重ねる（`SettingsStore::load`。外し�
 | `terminal_shell` / `terminal_shell_args` | 端末を開くたびに任意のコマンド |
 | `captain_agent` | 自分から起きて 1 ターン走る Captain の任命（人の明示操作に限る） |
 | `claude_ai_connectors` | claude.ai のコネクタ（メール・カレンダー等）をセッションへ持ち込む |
+| `chat.connectors` / `connectors` | Chat でコネクタを使うか（既定 off）/ サービスごとの ON / OFF と道具の権限。リポジトリの設定からは読まない（`USER_ONLY_KEYS`）。正は `CHAT.md` §5・§7 |
 | `chat` | 全チャットのシステムプロンプトへの追記と置き場（プロジェクトに紐づかない） |
 
 読むのは見た目と、人が押すまで何も起きない物（`quick_commands` は押すと端末で走るが、押すまで何も起きず中身は
@@ -531,34 +558,44 @@ Remote SSH を UI の条件分岐として足さない。local/SSH 共通の `Ho
 `project` / `search` / `lang` / `terminal` / `acp_client` は host の capability を使う。
 
 ```
-workspace/view -> project model -> Host trait <- LocalHost / SshHost
+workspace/view -> project model -> Host trait <- LocalHost / RemoteHost
                                       |
-                         versioned RPC over system OpenSSH
+            versioned RPC over 1 本の system OpenSSH（ControlMaster は使わない）
                                       |
-                           necoder-remote-server
+              necoder-remote-server（bootstrap → proxy → session の daemon）
 ```
 
+- 通り道の設計と受入条件の正は [`REMOTE-CHANNEL.md`](./REMOTE-CHANNEL.md)（2026-10-21・#79）。要点: **ssh は接続 1 回に
+  1 プロセス**（`-o ControlMaster=no -o ControlPath=none`）。ファイル操作の request と並んで、プロセス（LSP / ACP / 人の
+  コマンド）の stdio・端末の PTY・ポート転送の TCP を、同じ RPC の上の**ストリーム**（frame kind 5・id ごとに
+  channel と offset を数える・窓 1 MiB）として運ぶ。PTY とプロセスは接続先の **daemon が持つ**ので、接続が切れても
+  生き残り、繋ぎ直した client が受け取った位置から続きを受け取り直す（入力も同じ）。配備（remote-server を置く）も
+  bootstrap が同じ接続の中で済ませる＝認証は接続のたびに 1 回。手元の OS に依らず同じコード（Windows も mac も Linux も）
 - path identity は `(HostId, RemotePath)`。remote path を local `PathBuf` として OS API に渡さない。
 - UI/tree-sitter/dirty backup/credential は local。FS/watcher/search/Git/LSP/PTY/task/ACP は remote。
 - **Host は同期 trait ＝ UI スレッド（render・アクションハンドラ）から直接呼ばない**（2026-07-16 監査で規律化）。
   remote は 1 呼び出しが最大 `REQUEST_TIMEOUT`（30s）ブロックしうる。確立パターン
   （push/pull・gutter diff・横断検索と同じ `host.clone()` → `background_executor().spawn` → 前景で反映）に寄せる。
   render 内での FS/RPC 列挙は禁止 — ツリーが `slot.rows` にキャッシュするのと同型で、表示時に読んでキャッシュする。
-- 再接続（`host::ReconnectingClient`・2026-09-07 現在）: heartbeat は 5s ごとに Ping（timeout 5s）。
+  例外は「待たずに返す」と決めた入口だけ: `spawn_process`（開く request を背景で送り、それまでの stdin は溜める）と
+  `terminal_launch`（開き方を組むだけ・開くのは `TerminalView` が背景で行う）。
+- 再接続（`host::ReconnectingClient`・2026-09-07 / 2026-10-21 現在）: heartbeat は 5s ごとに Ping（timeout 5s）。
   時間切れでも受信バイトが進んでいれば「混んでいるだけ」と見て切らない（低速回線の大きな転送を巻き添えにしない）。
-  張り直しが決まったら古い接続に乗っていた request を即失敗させ session プロセスを落とす（待たせると各自の timeout まで帰らない）。
-  ControlMaster の作り直しは Hello が**時間切れ**のときだけ（即 EOF は remote-server 側の問題）。
-  端末/LSP/ACP の session は `ControlMaster=auto` で起こし master 不在なら自分が master になる＝ launch spec を組む関数はネットワークに触らない。
+  張り直しが決まったら古い接続に乗っていた request を即失敗させ ssh を落とす（待たせると各自の timeout まで帰らない）。
+  張り直した直後に、続けられるストリーム（端末・プロセス）を新しい接続へ付け直す（`StreamHub::reattach`）。
+  daemon は新しい接続が来たら古い接続を切る（1 session = 1 client・古い TCP の死を sshd が気付くのを待たない）。
   到達不能なホストでは 1 回の試行に十数秒かかるので、**待っている間に起きた失敗は待ち人が試し直さない**
   （到着より前の失敗＝ユーザーの新しい操作だけが繋ぎに行く）。切断中に操作するほど遅くなるのを防ぐ。
   実 SSH の回帰は `crates/host/tests/remote_ssh_live.rs`（`scripts/test-remote-ssh-docker.sh` が
-  Linux artifact の用意から container の凍結注入まで面倒を見る）。
+  Linux artifact の用意から container の凍結注入まで面倒を見る・Windows の client からは
+  `scripts/test-remote-ssh-wsl.ps1` が WSL のユーザー権限の sshd で同じ試験を流す）。
 - 接続状態の公開（2026-09-08）: `Host::connection_state()`（atomic 読み・I/O 無し＝ UI スレッド可）/
   `Host::watch_connection()`（変化の購読・std mpsc）/ `Host::reconnect()`（背景で heartbeat を 1 回前倒し。
   生きていれば何もしない）。遷移は `ReconnectingClient` が一手に握る（Unconnected → Connecting → Connected / Disconnected）。
   workspace は host ごとに 1 本の pump（`remote_connection.rs`）で notify を受け、statusbar の SSH チップが色と
-  「再接続」チップを出す。**SSH セッションに乗るプロセス（ACP/LSP/PTY）は自動再接続の外**: ssh の子が
-  落ちると stdout が EOF になり、そのプロセスは消える。ACP は `acp_client` が EOF（`is_incoming_transport_closed` /
+  「再接続」チップを出す。**ACP/LSP/PTY は daemon で生きていれば再接続をまたいで続く**（2026-10-21）。daemon ごと
+  消えた時（client が 10 分来ない・殺された）だけ、そのストリームは「見失った」になって stdout が EOF になる。
+  ACP は `acp_client` が EOF（`is_incoming_transport_closed` /
   待機中は `incoming_closed`）を見てセッションを畳み（`AgentEvent::SessionLost`）、次の送信で立ち上げ直す。
   待機中（ターンとターンの間）も `session/update` を読み、ターン中と同じ `handle_session_message` で捌く
   （コマンド一覧は `session/new` 直後、会話名はターン終了の数秒後に届く。読まずにいると次の prompt まで
@@ -570,15 +607,15 @@ workspace/view -> project model -> Host trait <- LocalHost / SshHost
   **一覧のためだけにエージェントを 1 本**起こして読む（`session/new` も prompt もしない）。どちらも `Host` 越しなので、
   SSH のプロジェクトではリモートのエージェント（＝リモートのアカウントの会話）に訊く。「新しいセッションで続ける」で
   忘れた会話 id・引き継げずに替わった id は `storage.thread_past_sessions` に残し、履歴の重複除けに使う。
-  LSP/PTY の同種の再 spawn は未着手（ROADMAP M9 残件）。
-- SSH は system binary + ControlMaster。認証・known_hosts・ProxyJump を再実装しない。
-  GUI 起動の ssh には TTY が無いので、パスワード / passphrase / host key 確認だけは
-  `SSH_ASKPASS` に necoder 自身を指して入力欄へ中継する（`host::install_askpass` →
-  `control_ipc` の `askpass` → `remote_ssh::AskpassPrompt`）。秘密を要求できるのは
+- SSH は system binary（mac / Linux の OpenSSH・Windows の OpenSSH for Windows）。認証・known_hosts・ProxyJump を
+  再実装しない。GUI 起動の ssh には TTY が無いので、パスワード / passphrase / host key 確認だけは
+  `SSH_ASKPASS` に necoder 自身を指して入力欄へ中継する（`host::ssh_link::install_askpass` →
+  `control_ipc` の `askpass` → `remote_ssh::AskpassPrompt`・Windows も同じ）。秘密を要求できるのは
   その ssh のために発行した token を持つ子プロセスだけで、秘密は保存しない。
 - server は単一 static binary、client と protocol/version を handshake、daemon + proxy で再接続可能にする。
-- wire は length-prefixed typed header + raw body。初版は request id/capability/frame limit を持ち、
-  stream/event/cancel は watch・PTY の protocol 化と同時に追加する。
+- wire は length-prefixed typed header + JSON meta + raw body（v4）。request id / frame limit を持ち、stream（frame kind 5）と
+  event（watch・`ne` の open）を同じ接続に載せる。**1 frame は 1 回の書き込みで出す**（分けると Nagle と遅延 ACK で
+  1 往復 ~40ms・REMOTE-CHANNEL §4）。
 - 途中で用が無くなる読み取り専用の command（変更レビューの `git diff` 等・`--no-optional-locks`）は
   `Host::run_command_cancellable(spec, cancel)`（2026-09-27・R02）: local は子の出力を待つ間に印を見て、
   立ったら子を止める。remote は 1 往復の途中で止める口が無いので、既定の実装が最後まで走らせてから結果を
@@ -588,8 +625,12 @@ workspace/view -> project model -> Host trait <- LocalHost / SshHost
   stream ごとに頭と尻を上限まで持ち、間は読み捨てる（子は止めない）。local は子を自分のプロセスグループで起こし、
   止める時はグループごと SIGTERM → 2 秒で SIGKILL。`pre_exec` で**シグナルのマスクと無視を既定へ戻す** —
   背景の executor のスレッド（macOS は GCD）は非同期のシグナルをブロックしていて、std の `Command` はマスクを
-  子へ継ぐ（戻さないと子に SIGTERM が届かず、止めるたびに SIGKILL の猶予を待つ）。remote は既定の実装
-  （1 往復で最後まで走らせて丸める・`can_stop_user_command` = false＝呼ぶ側は待たずに「中断」として畳む）。
+  子へ継ぐ（戻さないと子に SIGTERM が届かず、止めるたびに SIGKILL の猶予を待つ）。remote は `spawn_process` の
+  ストリームの子として起こし（`run_user_command_over_process`）、先頭の PID の目印から木ごと TERM → KILL する。
 - local implementation を先に `Host` へ移し、既存機能の回帰 test 後に SSH implementation を挿す。
 - security/performance/reliability の受入条件は
   [`research/remote-ssh-2026.md`](./research/remote-ssh-2026.md) を正とする。
+
+Chat の Codex セッションは `chat_core::preset::codex_session_preset` で構成する。`CODEX_CONFIG` に指示・ツール制限・アプリ権限・MCP をまとめ、ACP の mcpServers で OFF 指定が上書きされることを避ける。AI と権限の記憶は `chat.agent` / `chat.permission_modes`。詳細と未検証事項は `CHAT.md` 末尾。
+
+Codex の起動時は `acp_client::apply_codex_launch_model` がスレッドの選択モデルを `CODEX_CONFIG.model` に合わせる（接続の指定がない場合）。環境変数を重ねた後に既存の JSON オブジェクトへモデルだけを足し、Chat・席の指示や権限・MCP 制限を保つ。`session/load` 後の `SetConfig` では再開時のモデル不一致警告に間に合わないため、最初から選択モデルで会話を開く。未選択ならエージェントの既定に従う。アイドル停止の猶予は変えない。

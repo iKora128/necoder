@@ -407,7 +407,7 @@ impl gpui::AssetSource for Assets {
             "icons/columns-3.svg" => icon!("columns-3.svg"),
             "icons/layout-grid.svg" => icon!("layout-grid.svg"),
             "icons/message-square.svg" => icon!("message-square.svg"),
-            "icons/activity.svg" => icon!("activity.svg"),
+            "icons/inbox.svg" => icon!("inbox.svg"),
             "icons/maximize.svg" => icon!("maximize.svg"),
             "icons/minimize.svg" => icon!("minimize.svg"),
             "icons/fold-vertical.svg" => icon!("fold-vertical.svg"),
@@ -440,6 +440,14 @@ impl gpui::AssetSource for Assets {
             "icons/brand-qwen.svg" => icon!("brand-qwen.svg"),
             "icons/brand-opencode.svg" => icon!("brand-opencode.svg"),
             "icons/brand-kimi.svg" => icon!("brand-kimi.svg"),
+            // コネクタのサービス（Simple Icons・CC0・設定「コネクタ」）。
+            "icons/brand-gmail.svg" => icon!("brand-gmail.svg"),
+            "icons/brand-googlecalendar.svg" => icon!("brand-googlecalendar.svg"),
+            "icons/brand-googledrive.svg" => icon!("brand-googledrive.svg"),
+            "icons/brand-supabase.svg" => icon!("brand-supabase.svg"),
+            "icons/brand-figma.svg" => icon!("brand-figma.svg"),
+            "icons/brand-stripe.svg" => icon!("brand-stripe.svg"),
+            "icons/brand-drawio.svg" => icon!("brand-drawio.svg"),
             // ファイルタイプ別アイコン。言語ロゴ = Simple Icons（CC0）、フォルダ/汎用 = Lucide（ISC）。
             // すべて単色マスクとして描き、色は `file_type_color` で薄く付ける（形で見分ける・色は識別に集約）。
             "icons/file-rust.svg" => icon!("file-rust.svg"),
@@ -1059,11 +1067,17 @@ fn main() {
                     }
                 }
                 // 開発用: NECODER_ASKPASS_PROBE=1 で askpass 入力欄を開く（2s 後・描画検証）。
+                // `hostkey` なら初めてのホストの確認。
                 #[cfg(unix)]
-                if let Some(attempt) = std::env::var("NECODER_ASKPASS_PROBE")
+                if let Some((attempt, host_key)) = std::env::var("NECODER_ASKPASS_PROBE")
                     .ok()
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .filter(|attempt| *attempt >= 1)
+                    .and_then(|value| {
+                        if value == "hostkey" {
+                            return Some((1, true));
+                        }
+                        value.parse::<u32>().ok().map(|attempt| (attempt, false))
+                    })
+                    .filter(|(attempt, _)| *attempt >= 1)
                 {
                     if let Some(handle) = window.window_handle().downcast::<Workspace>() {
                         cx.spawn(async move |_workspace, cx| {
@@ -1071,7 +1085,7 @@ fn main() {
                                 .timer(std::time::Duration::from_millis(2000))
                                 .await;
                             let _ = handle.update(cx, |workspace, _window, cx| {
-                                workspace.debug_open_askpass(attempt, cx);
+                                workspace.debug_open_askpass(attempt, host_key, cx);
                             });
                         })
                         .detach();
@@ -2042,7 +2056,9 @@ mod tests {
     fn external_file_urls_preserve_folder_names() {
         let folder = std::env::temp_dir().join("folder with spaces 日本語 #1");
         let urls = vec![
-            url::Url::from_directory_path(&folder).expect("絶対パス").into(),
+            url::Url::from_directory_path(&folder)
+                .expect("絶対パス")
+                .into(),
             "https://example.com/ignored".into(),
             "invalid url".into(),
         ];
