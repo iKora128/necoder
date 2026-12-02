@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 pub const MAX_TRANSFER_FILES: usize = 10_000;
 /// 1 本の大きさの上限（接続先の daemon の 1 通の上限より小さく）。
 pub const MAX_TRANSFER_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// フォルダを作る `mkdir -p` 1 回に渡すパスの数（引数の長さの上限に当たらないよう分ける）。
+const MKDIR_BATCH: usize = 256;
 
 /// 送った（受け取った）もの。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,7 +60,7 @@ pub fn upload_into_on(
     let name = source
         .file_name()
         .with_context(|| format!("名前が取れない: {}", source.display()))?;
-    let destination = target_dir.join(name);
+    let destination = host.join_path(target_dir, Path::new(name));
     if host.metadata(&destination).is_ok() {
         bail!("既に存在する: {}", destination.display());
     }
@@ -84,35 +86,45 @@ pub fn upload_into_on(
         skipped: plan.skipped,
         ..TransferSummary::default()
     };
+    // 先にフォルダ（送るフォルダ自身と中のフォルダ全部）を作る。接続先の daemon は書き込み先の
+    // 親フォルダが無いと断る（`No such file or directory`）ので、ファイルを書いても親はできない。
+    // 接続先は常に POSIX。POSIX のシェルが無い手元の host（Windows）は書き込みが親を作るので任せる
+    // （空のフォルダだけは送らない）。
+    if host.has_posix_shell() {
+        let directories: Vec<PathBuf> = plan
+            .directories
+            .iter()
+            .map(|relative| host.join_path(&destination, relative))
+            .collect();
+        create_directories(host, target_dir, &directories)?;
+    }
     for (relative, length) in &plan.files {
         let bytes = read_local_file(&source.join(relative), *length)?;
-        let target = destination.join(relative);
+        let target = host.join_path(&destination, relative);
         host.write_file(&target, &bytes, WriteCondition::NotExists)
             .with_context(|| format!("送れない: {}", target.display()))?;
         summary.files += 1;
         summary.bytes += bytes.len() as u64;
     }
-    // ファイルを書けば親のフォルダはできる。できないのは空のフォルダだけなので、それだけ作る
-    // （接続先は常に POSIX。POSIX のシェルが無い host では空のフォルダは送らない）。
-    let empty: Vec<PathBuf> = plan
-        .empty_directories
-        .iter()
-        .map(|relative| join_relative(&destination, relative))
-        .collect();
-    if !empty.is_empty() && host.has_posix_shell() {
+    Ok((destination, summary))
+}
+
+/// `host` の上に `directories`（親から順）を `mkdir -p` で作る。`cwd` は既にあるフォルダ。
+fn create_directories(host: &dyn Host, cwd: &Path, directories: &[PathBuf]) -> Result<()> {
+    for batch in directories.chunks(MKDIR_BATCH) {
         let mut arguments = vec!["-p".to_string(), "--".to_string()];
-        arguments.extend(empty.iter().map(|path| path.to_string_lossy().to_string()));
+        arguments.extend(batch.iter().map(|path| path.to_string_lossy().to_string()));
         let output = host
-            .run_command(&CommandSpec::new("mkdir", target_dir).args(arguments))
-            .context("空のフォルダを作れない")?;
+            .run_command(&CommandSpec::new("mkdir", cwd).args(arguments))
+            .context("フォルダを作れない")?;
         if !output.success() {
             bail!(
-                "空のフォルダを作れない: {}",
+                "フォルダを作れない: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
     }
-    Ok((destination, summary))
+    Ok(())
 }
 
 /// `host` の `source`（ファイル / フォルダ）を手元の `target` へ保存する（ダウンロード）。
@@ -155,11 +167,12 @@ pub fn download_to_on(host: &dyn Host, source: &Path, target: &Path) -> Result<T
         ..TransferSummary::default()
     };
     for (relative, _) in &plan.files {
+        let remote = host.join_path(source, relative);
         let content = host
-            .read_file(&source.join(relative))
-            .with_context(|| format!("受け取れない: {}", source.join(relative).display()))?;
+            .read_file(&remote)
+            .with_context(|| format!("受け取れない: {}", remote.display()))?;
         if content.bytes.len() as u64 > MAX_TRANSFER_FILE_BYTES {
-            bail!("大きすぎる: {}", source.join(relative).display());
+            bail!("大きすぎる: {}", remote.display());
         }
         write_local_file(&target.join(relative), &content.bytes)?;
         summary.files += 1;
@@ -175,6 +188,8 @@ struct FolderPlan {
     files: Vec<(PathBuf, u64)>,
     /// 中に何も無いフォルダ（ファイルを書いても親としてできないもの・空の相対パス = 根そのもの）。
     empty_directories: Vec<PathBuf>,
+    /// たどったフォルダ全部（親が先・空の相対パス = 根そのもの）。アップロードが先に作る。
+    directories: Vec<PathBuf>,
     skipped: usize,
 }
 
@@ -202,6 +217,7 @@ fn plan_local_folder(root: &Path) -> Result<FolderPlan> {
         let directory = root.join(&relative);
         let entries = std::fs::read_dir(&directory)
             .with_context(|| format!("読めない: {}", directory.display()))?;
+        plan.directories.push(relative.clone());
         let mut is_empty = true;
         for entry in entries {
             let entry = entry?;
@@ -229,7 +245,7 @@ fn plan_remote_folder(host: &dyn Host, root: &Path) -> Result<FolderPlan> {
     let mut plan = FolderPlan::default();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
-        let directory = root.join(&relative);
+        let directory = host.join_path(root, &relative);
         let entries = host
             .read_dir(&directory)
             .with_context(|| format!("読めない: {}", directory.display()))?;
@@ -464,5 +480,121 @@ mod tests {
                 skipped: 1
             }
         );
+    }
+    /// 接続先の daemon と同じく、書き込み先の親フォルダが無ければ断る host（`server_resolve_write`）。
+    /// `mkdir -p` は手元のシェルを使わず Rust で作る（Windows でも回るように）。
+    struct DaemonLikeHost {
+        mkdir_arguments: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Host for DaemonLikeHost {
+        fn id(&self) -> &str {
+            "daemon-like"
+        }
+        fn display_name(&self) -> &str {
+            "daemon-like"
+        }
+        fn is_remote(&self) -> bool {
+            true
+        }
+        fn host_for_project(&self, path: &Path) -> Result<std::sync::Arc<dyn Host>> {
+            LocalHost.host_for_project(path)
+        }
+        fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+            LocalHost.canonicalize(path)
+        }
+        fn metadata(&self, path: &Path) -> Result<host::HostMetadata> {
+            LocalHost.metadata(path)
+        }
+        fn read_dir(&self, path: &Path) -> Result<Vec<host::HostEntry>> {
+            LocalHost.read_dir(path)
+        }
+        fn read_file(&self, path: &Path) -> Result<host::FileContent> {
+            LocalHost.read_file(path)
+        }
+        fn write_file(
+            &self,
+            path: &Path,
+            bytes: &[u8],
+            condition: WriteCondition,
+        ) -> Result<host::FileRevision> {
+            let parent = path.parent().context("親が無い")?;
+            if !parent.is_dir() {
+                bail!("remote request_failed: No such file or directory (os error 2)");
+            }
+            LocalHost.write_file(path, bytes, condition)
+        }
+        fn list_files(&self, root: &Path, limit: usize) -> Result<Vec<PathBuf>> {
+            LocalHost.list_files(root, limit)
+        }
+        fn search_project(
+            &self,
+            root: &Path,
+            spec: &host::TextSearchSpec,
+            file_limit: usize,
+        ) -> Result<Vec<host::TextSearchHit>> {
+            LocalHost.search_project(root, spec, file_limit)
+        }
+        fn run_command(&self, spec: &CommandSpec) -> Result<host::CommandOutput> {
+            assert_eq!(spec.program, "mkdir", "フォルダ作り以外は流さない");
+            let mut arguments = spec.args.iter().skip_while(|argument| *argument != "--");
+            arguments.next();
+            for argument in arguments {
+                self.mkdir_arguments
+                    .lock()
+                    .unwrap()
+                    .push(argument.to_string());
+                std::fs::create_dir_all(argument)?;
+            }
+            Ok(host::CommandOutput {
+                status_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+        fn run_command_cancellable(
+            &self,
+            spec: &CommandSpec,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<Option<host::CommandOutput>> {
+            LocalHost.run_command_cancellable(spec, cancel)
+        }
+        fn spawn_process(&self, spec: &CommandSpec) -> Result<host::HostProcess> {
+            LocalHost.spawn_process(spec)
+        }
+        fn terminal_launch(&self, cwd: &Path) -> Result<Option<host::TerminalLaunch>> {
+            LocalHost.terminal_launch(cwd)
+        }
+    }
+
+    /// 接続先には送るフォルダがまだ無い。書き込みが親を作らない daemon でも、先にフォルダを
+    /// 作ってから書くので、入れ子のフォルダごと届く（以前は 1 本目で `No such file` だった）。
+    #[test]
+    fn a_folder_reaches_a_daemon_that_does_not_create_parents() {
+        let (local, remote) = scratch("daemon_parents");
+        let folder = local.join("chunk_output_data");
+        std::fs::create_dir_all(folder.join("deep/er")).unwrap();
+        std::fs::create_dir_all(folder.join("empty")).unwrap();
+        std::fs::write(folder.join("0022.html"), "<p>").unwrap();
+        std::fs::write(folder.join("deep/er/note.txt"), "x").unwrap();
+        let host = DaemonLikeHost {
+            mkdir_arguments: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let (destination, summary) = upload_into_on(&host, &folder, &remote).unwrap();
+
+        assert_eq!(destination, remote.join("chunk_output_data"));
+        assert_eq!(summary.files, 2);
+        assert_eq!(
+            std::fs::read_to_string(destination.join("deep/er/note.txt")).unwrap(),
+            "x"
+        );
+        assert!(destination.join("empty").is_dir(), "空のフォルダも作る");
+        let created = host.mkdir_arguments.lock().unwrap().clone();
+        assert!(
+            created.contains(&destination.to_string_lossy().to_string()),
+            "送るフォルダ自身を作る: {created:?}"
+        );
+        cleanup(&local);
     }
 }
