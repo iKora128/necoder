@@ -1,6 +1,6 @@
 name: Release
 
-# タグ push（v1.2.3 等）で mac の署名済み .dmg と Windows の .zip を作って
+# タグ push（v1.2.3 等）で mac の署名済み .dmg と Windows の .zip、Linux の .tar.gz を作って
 # GitHub Release に添付する。手動実行（workflow_dispatch）ではビルド確認だけ（artifact 添付）。
 # Windows は W0〜W6 完了（2026-08-25）につき **mac と同格**＝落ちたらリリースを止める。
 #
@@ -388,3 +388,84 @@ jobs:
           files: |
             dist/necoder-windows-x64.zip
             dist/necoder-windows-x64-setup.exe
+
+  # Linux（Ubuntu / Debian など）の tar.gz。展開して `./install.sh` で ~/.local へ入る（docs/INSTALL.md）。
+  # **22.04 でビルドする** = glibc 2.35 にリンクされ、22.04 / 24.04 / Debian 12 で動く（新しい
+  # ランナーで作ると古い glibc の機械で起動しない）。arm64 は GitHub の arm ランナー（公開リポジトリは無料）。
+  # Windows と同じく continue-on-error は付けない（落ちたら tar.gz の無いリリースに気づけるように）。
+  linux:
+    needs: remote-servers
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+      # gpui の Linux（wayland / x11 feature・crates/necoder/Cargo.toml）がリンクする物。
+      - name: GPUI Linux の依存
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libxcb1-dev libzstd-dev libasound2-dev libfontconfig1-dev libfreetype6-dev libssl-dev
+      - name: Remote host のビルド
+        working-directory: relay
+        run: |
+          npm ci
+          npm run build
+      - name: Build（release）
+        run: cargo build --locked --release -p necoder
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-x86_64-unknown-linux-musl
+          path: target/x86_64-unknown-linux-musl/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: remote-aarch64-unknown-linux-musl
+          path: target/aarch64-unknown-linux-musl/release
+      - name: tar.gz を作る
+        run: bash ./scripts/bundle-linux.sh --skip-build
+        env:
+          NECODER_REQUIRE_REMOTE_SERVERS: '1'
+      # mac と同じ起動即死ガード（ワークスペースの crates/ の絶対パスを実行時に読むコードが紛れていないか）と、
+      # 中身・CLI が動くことの確認（`necoder cli --version` は GUI を開かない）。
+      - name: 配布物を検証
+        run: |
+          set -euo pipefail
+          stage=dist/linux-stage/necoder
+          hits=$(strings "$stage/necoder" | grep -F "${GITHUB_WORKSPACE}/crates" || true)
+          if [ -n "$hits" ]; then
+            echo "::error::necoder が実行時にビルドマシンのパスを参照している:"
+            echo "$hits"
+            exit 1
+          fi
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            file "$stage/remote/$target/necoder-remote-server" | grep -q ELF
+          done
+          test -s "$stage/control/host.mjs"
+          test -x "$stage/install.sh"
+          "$stage/necoder" cli --version
+          objdump -T "$stage/necoder" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+          test -s "dist/necoder-linux-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: necoder-linux-${{ matrix.arch }}
+          path: dist/necoder-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+      - name: Release 本文を CHANGELOG から生成
+        if: startsWith(github.ref, 'refs/tags/')
+        run: bash ./scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > dist/release-notes.md
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          body_path: dist/release-notes.md
+          files: dist/necoder-linux-${{ matrix.arch }}.tar.gz

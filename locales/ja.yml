@@ -1249,6 +1249,7 @@ settings:
   cli_install_button: インストール
   cli_uninstall_button: 削除
   cli_busy: 実行中…
+  cli_not_on_path: "%{dir} がまだ PATH に入っていません。ログインし直すと `ne` が使えます"
   cli_admin_prompt: necoder の ne コマンドを /usr/local/bin にインストールします。
   cli_admin_prompt_remove: necoder の ne コマンドを /usr/local/bin から削除します。
   dev_bundle_shared_install: "necoder Dev.app からは変更できません。この場所は常用の necoder と共有しているため、常用の necoder から操作してください。"

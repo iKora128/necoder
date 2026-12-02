@@ -21,6 +21,8 @@ mod askpass;
 mod cli;
 /// Windows: 端末から CLI として使う時に親のコンソールへ繋ぐ。
 mod console;
+#[cfg(target_os = "linux")]
+mod desktop_entry;
 mod fleet;
 /// MCP サーバ（`necoder mcp`）。AI エージェントがプロジェクトを操作する口。
 mod mcp;
@@ -613,9 +615,15 @@ fn open_planned_windows(
                 }),
                 // mac は自前ドラッグのため false・Windows は OS のドラッグのため true（定数の doc 参照）。
                 is_movable: workspace::WINDOW_IS_MOVABLE,
+                // Linux は OS の titlebar を外して自前で描く（client_decorations.rs）。
+                window_decorations: workspace::WINDOW_DECORATIONS,
+                window_background: workspace::WINDOW_BACKGROUND,
+                // Linux のドックの名前とアイコン（desktop_entry.rs の .desktop と突き合わせる）。
+                app_id: workspace::window_app_id(),
                 ..Default::default()
             },
             move |window, cx| {
+                workspace::identify_window(window);
                 // 窓を閉じる時の関所（最後の窓の確認・O4）と、閉じたら DB の自分の行に閉じ印。
                 if let Some(persistence) = &persistence {
                     workspace::install_window_close_hook(window, cx, persistence);
@@ -843,7 +851,10 @@ fn main() {
         stage(&startup, "settings_ready");
         // OS 通知（O12）の身元。Windows の通知は AppUserModelID が無いと出ない（mac は bundle ID
         // が身元なので何もしない・Linux は表示名だけ使う）。bundle-mac.sh の CFBundleIdentifier と揃える。
-        cx.set_app_identity("dev.necoder.editor", "necoder");
+        cx.set_app_identity(workspace::APP_ID, "necoder");
+        // Linux のドック・Alt+Tab に名前とアイコンを出す（.desktop とアイコンを裏で最新にする）。
+        #[cfg(target_os = "linux")]
+        desktop_entry::install_in_background();
         // 通知を押した時の行き先と、Dock の要対応バッジの数え直し（O12）。
         workspace::install_agent_notifications(cx);
         // エージェントが作業している間はスリープさせない（O13・設定 `keep_awake`）。

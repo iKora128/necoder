@@ -234,12 +234,28 @@ impl Workspace {
 
     /// Web タブを開く（同じ URL のタブがあればそこへ移る）。対話での入口なので、設定ホーム・
     /// AI 全画面・Fleet を畳んでエディタ領域を前に出す（Fleet には Web タブを見せる面が無い）。
+    ///
+    /// WebView の無い環境（Linux）では既定のブラウザへ渡す（Web タブは「表示できない」の札しか
+    /// 出せないので、localhost のリンクを押しても行き止まりにしない・2026-12-02）。起動時の復元
+    /// （[`Self::show_web_tab`]）はここを通らない＝起動のたびにブラウザが開くことはない。
     pub(crate) fn open_web_tab(
         &mut self,
         url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !webview_view::is_supported() {
+            if let Err(error) = crate::crash::open_url(&url) {
+                eprintln!("URL を開けない: {error:#}");
+                let color = self.accent();
+                self.push_toast(
+                    i18n::t!("link.open_failed", "target" => &url).into(),
+                    color,
+                    cx,
+                );
+            }
+            return;
+        }
         self.chrome.show_settings = false;
         self.exit_agent_full_screen(cx);
         if self.chrome.fleet_mode {
@@ -963,6 +979,10 @@ mod tests {
 
     /// HTML ファイルは内蔵の配信で Web タブに開く: 鍵はファイルの `file://`、中身は 127.0.0.1 の
     /// token 付きの URL から配られ、同じファイルは同じタブへ戻る。タブを閉じたら配信も止まる。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn html_files_open_in_a_web_tab_through_the_built_in_server(cx: &mut gpui::TestAppContext) {
         let fixture = Fixture::new("static_open", cx);
@@ -1019,6 +1039,10 @@ mod tests {
 
     /// 内蔵の配信のページで選んだ要素は、token 付きの URL ではなくファイルのパスで composer に入る
     /// （起動ごとに変わる URL は AI には意味が無い・直すのはそのファイル）。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn a_static_page_is_named_by_its_file_in_the_prompt(cx: &mut gpui::TestAppContext) {
         let fixture = Fixture::new("static_prompt", cx);
@@ -1059,6 +1083,10 @@ mod tests {
     }
 
     /// 内蔵の配信の Web タブも再起動で同じ位置に戻る（鍵のファイルから配り直す）。消えたファイルは戻さない。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn static_web_tabs_come_back_after_a_restart(cx: &mut gpui::TestAppContext) {
         let fixture = Fixture::new("static_restore", cx);
@@ -1089,6 +1117,10 @@ mod tests {
 
     /// 配っているフォルダの中のファイルが変わったら（既存のファイル監視）、その Web タブを読み込み直す。
     /// フォルダの外・`.git` の変化では読み込み直さない。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn changes_in_the_served_folder_reload_the_web_tab(cx: &mut gpui::TestAppContext) {
         let fixture = Fixture::new("static_watch", cx);
@@ -1130,6 +1162,10 @@ mod tests {
     }
 
     /// SSH のプロジェクトの HTML は配らない（手元のファイルだけ）。配信も起こさない。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn html_in_an_ssh_project_is_not_served(cx: &mut gpui::TestAppContext) {
         let fixture = Fixture::new("static_ssh", cx);
@@ -1161,6 +1197,10 @@ mod tests {
 
     /// transcript などから URL を開くと、localhost 系は Web タブになり、同じ URL は重複しない。
     /// オーバーレイ中は WebView を隠し（キーも GPUI へ返し）、閉じたら戻す。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn localhost_urls_open_one_web_tab_that_steps_aside_for_overlays(
         cx: &mut gpui::TestAppContext,
@@ -1214,6 +1254,10 @@ mod tests {
 
     /// Design Mode で選んだ要素は、その Web タブが居るプロジェクトのアクティブなスレッドの composer に
     /// 足される（送らない）。切り抜きが無い時はテキストだけ足して、撮れなかったと知らせる。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn picked_elements_land_in_the_composer_of_the_tab_session(cx: &mut gpui::TestAppContext) {
         let fixture = Fixture::new("design", cx);
@@ -1367,6 +1411,10 @@ mod tests {
     /// R05: 宛先は選んだ瞬間に決まる。撮っている間にスレッドを切り替えたら今のスレッドへは添えない。
     /// 読み直した後の古い結果は捨て、Design を始め直していたら新しい Design を止めない。
     /// 複数選んだ時は、撮り終わる順が逆でも選んだ順に添える。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn picked_elements_go_where_they_were_picked_and_in_order(cx: &mut gpui::TestAppContext) {
         i18n::set_locale("ja");
@@ -1500,6 +1548,10 @@ mod tests {
     }
 
     /// Design 中に GPUI 側へキーが来ている時も Esc で Design を抜ける。Web タブが無い時の ⌘⇧D は案内だけ。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn escape_leaves_design_and_design_needs_a_web_tab(cx: &mut gpui::TestAppContext) {
         let fixture = Fixture::new("escape", cx);
@@ -1540,6 +1592,10 @@ mod tests {
 
     /// ツールバーの `Design` は ⌘⇧D と同じ入口（action）を通る。WebView がまだ無い（テスト窓には
     /// ネイティブの WebView が作られない）時は始めずに案内する。
+    #[cfg_attr(
+        target_os = "linux",
+        ignore = "Linux は WebView を持たない（WebKitGTK を引かない判断・webview_view::is_supported）"
+    )]
     #[gpui::test]
     fn the_design_chip_goes_through_the_same_action(cx: &mut gpui::TestAppContext) {
         let fixture = Fixture::new("chip", cx);
@@ -1723,6 +1779,29 @@ mod tests {
         workspace.update_in(cx, |workspace, _window, _cx| stop_watchers(workspace));
     }
 
+    /// WebView の無い環境（Linux）: localhost のリンクは Web タブではなく既定のブラウザで開く
+    /// （「表示できません」の札で行き止まりにしない）。
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn without_a_webview_localhost_links_open_in_the_browser(cx: &mut gpui::TestAppContext) {
+        let fixture = Fixture::new("linux_browser", cx);
+        let project = fixture.project.clone();
+        let (workspace, cx) = cx
+            .add_window_view(|_window, cx| Workspace::new(vec![project], Theme::dark(), None, cx));
+        workspace.update_in(cx, |workspace, _window, cx| {
+            stop_watchers(workspace);
+            workspace.open_url("http://localhost:4321/docs", cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            assert!(workspace.tabs.is_empty(), "Web タブは作らない");
+            assert!(crate::crash::OPENED_URLS.with(|opened| opened
+                .borrow()
+                .contains(&"http://localhost:4321/docs".to_string())));
+            stop_watchers(workspace);
+        });
+    }
+
     /// パレットの入力欄は localhost しか通さない（任意の URL を開く欄にしない）。
     #[gpui::test]
     fn the_palette_input_only_accepts_localhost(cx: &mut gpui::TestAppContext) {
@@ -1735,10 +1814,18 @@ mod tests {
             workspace.confirm_localhost_input("example.com", window, cx);
             assert!(workspace.tabs.is_empty(), "外部のホストは開かない");
             workspace.confirm_localhost_input("5173", window, cx);
-            assert_eq!(
-                workspace.tabs.first().map(|tab| tab.path.clone()),
-                Some(PathBuf::from("http://localhost:5173/"))
-            );
+            if webview_view::is_supported() {
+                assert_eq!(
+                    workspace.tabs.first().map(|tab| tab.path.clone()),
+                    Some(PathBuf::from("http://localhost:5173/"))
+                );
+            } else {
+                // WebView の無い環境（Linux）は既定のブラウザへ渡す。
+                assert!(workspace.tabs.is_empty());
+                assert!(crate::crash::OPENED_URLS.with(|opened| opened
+                    .borrow()
+                    .contains(&"http://localhost:5173/".to_string())));
+            }
             stop_watchers(workspace);
         });
     }

@@ -1367,12 +1367,15 @@ LISTEN 0      128          0.0.0.0:8000      0.0.0.0:*    users:((\"python3\",pi
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
+        // WebView の無い環境（Linux）は Web タブではなく既定のブラウザへ渡る（`open_web_tab`）。
         let opened = |workspace: &Workspace, url: &str| {
             workspace.pending_web_url.as_deref() == Some(url)
                 || workspace
                     .tabs
                     .iter()
                     .any(|tab| tab.path == web_tab_key(url))
+                || crate::crash::OPENED_URLS
+                    .with(|opened| opened.borrow().iter().any(|opened| opened == url))
         };
         workspace.update_in(cx, |workspace, _window, cx| {
             assert_eq!(row(workspace).forwarded, Some(15173));

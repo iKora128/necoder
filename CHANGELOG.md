@@ -5,6 +5,44 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+## [0.1.42] - 2026-12-03
+
+necoder now runs on Linux. Ubuntu 22.04+ and Debian 12+ (x86_64 and arm64) get a preview build with a one-line installer. You can also see and remove the phones connected to necoder, and Remote SSH folder uploads and deploy errors work better.
+
+### Added
+
+- **Linux (preview)**: `necoder-linux-x86_64.tar.gz` and `necoder-linux-arm64.tar.gz` on Releases. `install.sh` installs for your user only (no sudo) into `~/.local/lib/necoder`, adds necoder to the app list and the dock with its icon, and puts the `ne` command in `~/.local/bin`. See [docs/INSTALL.md](https://github.com/iKora128/necoder/blob/main/docs/INSTALL.md). On Linux:
+  - necoder draws its own title bar (no second system title bar) and you resize the window from its edges.
+  - API keys for connections are kept in your keyring (GNOME Keyring / KWallet), and "keep awake while agents work" uses `systemd-inhibit`.
+  - Localhost links, PDF and HTML preview open in your browser or default app, because there is no built-in web view on Linux yet.
+  - necoder tells you when a new version is out and opens the release page.
+- **Registered devices in Settings › Phone connection**: each phone shows its type, whether it is connected, when it was paired and last seen, and how many projects it shares. You can remove one (with a confirmation). When a new phone is paired, necoder shows a notice and your other phones get a push.
+
+### Fixed
+
+- **Remote SSH: uploading a folder** failed with "No such file or directory" at the first file. necoder now creates the folders first. Thanks to @sugimasav005 (#87).
+- **Remote SSH: empty folders** created, moved or deleted in the terminal did not show up in (or disappear from) the file tree. Thanks to @sugimasav005 (#88).
+- **Remote SSH: placing the server** showed only "exit code: 1" when it failed. It now says why (version, SHA-256, unpacking or placing) and what to do. Thanks to @sugimasav005 (#89).
+
+### 日本語
+
+necoder が Linux で動くようになりました。Ubuntu 22.04 以降と Debian 12 以降（x86_64 / arm64）向けに、1 行で入るプレビュー版を出しました。スマホ連携で登録したスマホの一覧と削除ができるようになり、Remote SSH のフォルダのアップロードと配備の失敗の表示も直しました。
+
+### 追加
+
+- **Linux（プレビュー版）**: Releases に `necoder-linux-x86_64.tar.gz` と `necoder-linux-arm64.tar.gz` を付けました。`install.sh` が自分のユーザーだけに入れ（sudo は不要）、置き場は `~/.local/lib/necoder` です。アプリ一覧とドックにアイコン付きで登録し、`ne` コマンドを `~/.local/bin` に置きます。手順は [docs/INSTALL.md](https://github.com/iKora128/necoder/blob/main/docs/INSTALL.md#necoder-のインストール) にあります。Linux では:
+  - necoder が自分で titlebar を描きます（OS の titlebar と 2 段になりません）。窓の縁を掴んで大きさを変えられます。
+  - 接続の API キーはキーリング（GNOME キーリング / KWallet）に入ります。「作業中はスリープさせない」は `systemd-inhibit` を使います。
+  - localhost のリンク・PDF・HTML のプレビューは、ブラウザか既定のアプリで開きます（Linux にはまだ組み込みの WebView がありません）。
+  - 新しいバージョンが出ると知らせ、リリースのページを開きます。
+- **設定 › スマホ連携 の登録済みの端末**: 端末ごとに種類・接続中かどうか・登録と最終接続の時刻・共有しているプロジェクト数を出し、確認つきで削除できます。新しい端末が登録されると necoder に知らせが出て、ほかの登録済みのスマホに Push が届きます。
+
+### 修正
+
+- **Remote SSH のフォルダのアップロード**が、1 つ目のファイルで「No such file or directory」になっていました。先にフォルダを作るようにしました。@sugimasav005 さん、ありがとうございました（#87）。
+- **Remote SSH で、ターミナルで作った・移した・消した空のフォルダ**がツリーに出ない（消えない）ことがありました。@sugimasav005 さん、ありがとうございました（#88）。
+- **Remote SSH のサーバの配備**に失敗したとき、「exit code: 1」しか出ていませんでした。理由（バージョン・SHA-256・展開・配置）と、どうすればいいかを出すようにしました。@sugimasav005 さん、ありがとうございました（#89）。
+
 ## [0.1.41] - 2026-11-26
 
 Two Windows crashes are fixed: opening a localhost link, and sending to a thread in a window with no project. Opening a remote folder as a project from a Windows client works again.

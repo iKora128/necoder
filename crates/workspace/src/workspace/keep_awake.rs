@@ -11,7 +11,8 @@
 //! - 電池の時も掴む。作業が終われば放すので、掴む長さはターンの長さで頭打ちになる（スマホ連携の
 //!   ホストが電池の間は掴まないのは、あちらが**終わりの無い**掴み方だから・JOURNAL 2026-09-13）。
 //! - macOS は `caffeinate -i -w <necoder の pid>`（necoder が落ちても一緒に抜ける）。Windows は
-//!   `SetThreadExecutionState`（前景スレッドに付く・プロセスが終われば消える）。ほかの OS は
+//!   `SetThreadExecutionState`（前景スレッドに付く・プロセスが終われば消える）。Linux は
+//!   `systemd-inhibit --what=idle`（necoder が落ちても一緒に抜ける・2026-12-02）。ほかの OS は
 //!   何もしない（設定の行も出さない）。
 //!
 //! 数え直すのはスレッドの状態台帳（`RunningRegistry`）と設定が変わるたび（Dock バッジと同じ経路）。
@@ -21,7 +22,8 @@ use agent_panel::{RunningRegistry, ThreadActivity};
 use settings_core::KeepAwake;
 
 /// この OS で寝かせない手段を持っているか（持たない OS では何もしない）。
-pub(crate) const KEEP_AWAKE_SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
+pub(crate) const KEEP_AWAKE_SUPPORTED: bool =
+    cfg!(any(target_os = "macos", windows, target_os = "linux"));
 
 /// 寝かせないでおくか: 設定が「作業中の間」で、作業中のスレッドが 1 本でもある。
 pub(crate) fn wants_wake_lock(mode: KeepAwake, working_threads: usize) -> bool {
@@ -182,7 +184,66 @@ fn acquire_wake_lock() -> anyhow::Result<Box<dyn WakeLock>> {
     Ok(Box::new(ThreadExecutionState))
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+/// Linux: systemd-logind の抑止（`systemd-inhibit`）。抱えている間だけ効き、落とすと止める。
+///
+/// `--what=idle` = 放っておいた時の自動サスペンド（GNOME の「自動サスペンド」は idle で走る）を止める。
+/// 人が選んだサスペンド・蓋を閉じた時は止めない（`sleep` / `handle-lid-switch` は抱えない＝mac の
+/// `caffeinate -i` と同じ線引き）。差分: GNOME は idle を止めると画面の消灯も止まる（mac は画面が消える）。
+///
+/// 抱える間の中身は `tail --pid=<necoder> -f /dev/null` ＝ necoder が落ちたら抜ける（caffeinate の `-w` と
+/// 同じ保険）。systemd-inhibit と tail を同じプロセスグループに置き、放す時はグループごと止める。
+#[cfg(target_os = "linux")]
+fn acquire_wake_lock() -> anyhow::Result<Box<dyn WakeLock>> {
+    use anyhow::Context as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    struct Inhibit(std::process::Child);
+
+    impl WakeLock for Inhibit {
+        fn is_held(&mut self) -> bool {
+            matches!(self.0.try_wait(), Ok(None))
+        }
+    }
+
+    impl Drop for Inhibit {
+        fn drop(&mut self) {
+            if let Ok(group) = libc::pid_t::try_from(self.0.id()) {
+                // SAFETY: 自分で作ったプロセスグループ（先頭 = systemd-inhibit）へのシグナルだけ。
+                if unsafe { libc::kill(-group, libc::SIGTERM) } != 0 {
+                    eprintln!(
+                        "systemd-inhibit を止められない: {:#}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            if let Err(error) = self.0.wait() {
+                eprintln!("systemd-inhibit を回収できない: {error:#}");
+            }
+        }
+    }
+
+    let child = child_process::command("systemd-inhibit")
+        .args([
+            "--what=idle",
+            "--who=necoder",
+            "--why=AI agent is working",
+            "--mode=block",
+            "tail",
+            &format!("--pid={}", std::process::id()),
+            "-f",
+            "/dev/null",
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("systemd-inhibit を起動できない")?;
+    Ok(Box::new(Inhibit(child)))
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn acquire_wake_lock() -> anyhow::Result<Box<dyn WakeLock>> {
     anyhow::bail!("この OS ではスリープを止める手段を持っていない")
 }

@@ -496,7 +496,7 @@ project 層から**外してから**重ねる（`SettingsStore::load`。外し�
 - **置き場**: 宛先（ひな形・名前・形式・ベース URL）は `connections.<id>`、エージェントごとの選択は
   `agent_connections.<agent id>`（どちらも user の層だけ）。**API キーは OS のキーチェーン**
   （`acp_client::connections::secrets`・項目名 `necoder.connection.<id>`・macOS = ログインのキーチェーン /
-  Windows = 資格情報マネージャ / Linux は未対応で保存できない旨を出す）。settings.json にキーの欄は無い。
+  Windows = 資格情報マネージャ / Linux = Secret Service（GNOME キーリング等・属性 `service` / `account`・zbus 経由で C 依存なし）。Secret Service が居ない環境は保存できない旨を出す）。settings.json にキーの欄は無い。
   **necoder 自身はこのキーで API を呼ばない** — エージェントを起こす時に渡すだけ（issue #38 §5-1）
 - **キーの読み書きは背景のスレッド**（macOS は許可のダイアログで止まりうる）。設定の面のキーの有無は中身を読まずに
   項目の属性だけで引く（`SecretStore::contains`・ダイアログを出さない）。中身を読むのはセッションを起こす時だけ。

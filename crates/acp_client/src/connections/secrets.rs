@@ -7,8 +7,10 @@
 //!   読まずに**確かめる（項目の属性だけを引く＝「キーチェーンの使用を許可しますか」を出さない）。中身を
 //!   読むのはエージェントを起こす時だけ
 //! - **Windows** = 資格情報マネージャ（汎用の資格情報）
-//! - **Linux** はまだ持続するキーチェーン（Secret Service）に繋いでいない（D-Bus のビルド依存が要る）＝
-//!   保存できない旨を [`KeychainUnavailable`] で返す
+//! - **Linux** = Secret Service（GNOME キーリング / KWallet・D-Bus・2026-12-02）。「パスワードと鍵」
+//!   （seahorse）で見える・消せる。項目は属性 `service` / `account` で引く。有無は属性の検索だけで
+//!   確かめ、中身は読まない（鍵の掛かったキーリングでも解錠のダイアログを出さない）。Secret Service が
+//!   無い環境（ヘッドレス・最小構成の WM）は保存できない旨を [`KeychainUnavailable`] で返す
 //!
 //! テストと隔離した offscreen の起動は [`MemoryStore`] を使う（本物のキーチェーンに触れない）。
 //! どちらを使うかは呼び手（アプリの起動）が決める — この crate は既定でキーチェーンへ行かない。
@@ -37,7 +39,7 @@ pub fn service_name(connection_id: &str) -> String {
 /// キーチェーンの項目のアカウント名（どの接続も同じ。接続はサービス名で分ける）。
 pub const ACCOUNT: &str = "api-key";
 
-/// この OS ではキーチェーンに置けない（Linux はまだ繋いでいない）。UI はこれを見て文を出す。
+/// この OS（または今の環境）ではキーチェーンに置けない（Linux で Secret Service が居ない時）。UI はこれを見て文を出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeychainUnavailable;
 
@@ -49,7 +51,7 @@ impl std::fmt::Display for KeychainUnavailable {
 
 impl std::error::Error for KeychainUnavailable {}
 
-/// OS のキーチェーン（macOS / Windows）。
+/// OS のキーチェーン（macOS / Windows / Linux の Secret Service）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Keychain;
 
@@ -130,7 +132,122 @@ impl SecretStore for Keychain {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+/// Linux の Secret Service（GNOME キーリング / KWallet）。D-Bus は gpui_linux と同じ zbus を使う。
+#[cfg(target_os = "linux")]
+mod secret_service_store {
+    use super::{service_name, KeychainUnavailable, ACCOUNT};
+    use anyhow::{Context as _, Result};
+    use secret_service::blocking::{Item, SecretService};
+    use secret_service::{EncryptionType, Error};
+    use std::collections::HashMap;
+
+    /// 項目に付ける属性。`service` / `account` は他のツール（secret-tool・keyring crate）と同じ名前。
+    fn attributes(service: &str) -> HashMap<&str, &str> {
+        HashMap::from([
+            ("service", service),
+            ("account", ACCOUNT),
+            ("application", "necoder"),
+        ])
+    }
+
+    /// Secret Service へ繋ぐ。居なければ [`KeychainUnavailable`]（UI が「この環境では保存できない」を出す）。
+    fn connect() -> Result<SecretService<'static>> {
+        match SecretService::connect(EncryptionType::Dh) {
+            Ok(service) => Ok(service),
+            Err(Error::Unavailable) => Err(KeychainUnavailable.into()),
+            Err(error) => Err(error).context("Secret Service に繋げない"),
+        }
+    }
+
+    /// 項目を探す。鍵の掛かった項目も含める（有無だけなら解錠は要らない）。
+    fn find<'a>(service: &'a SecretService<'a>, name: &str) -> Result<Vec<Item<'a>>> {
+        let found = service
+            .search_items(attributes(name))
+            .context("Secret Service を引けない")?;
+        Ok(found.unlocked.into_iter().chain(found.locked).collect())
+    }
+
+    pub fn contains(connection_id: &str) -> Result<bool> {
+        let service = connect()?;
+        let found = !find(&service, &service_name(connection_id))?.is_empty();
+        Ok(found)
+    }
+
+    pub fn get(connection_id: &str) -> Result<Option<String>> {
+        let service = connect()?;
+        let items = find(&service, &service_name(connection_id))?;
+        let Some(item) = items.first() else {
+            return Ok(None);
+        };
+        // 鍵の掛かったキーリングなら OS の解錠ダイアログが出る（読むのはエージェントを起こす時だけ）。
+        item.ensure_unlocked()
+            .context("キーリングの鍵を開けられない")?;
+        let secret = item.get_secret().context("キーリングからキーを読めない")?;
+        String::from_utf8(secret)
+            .map(Some)
+            .context("キーリングのキーが文字列ではない")
+    }
+
+    pub fn set(connection_id: &str, secret: &str) -> Result<()> {
+        let service = connect()?;
+        let collection = match service.get_default_collection() {
+            Ok(collection) => collection,
+            Err(_) => service
+                .get_any_collection()
+                .context("キーリングが見つからない")?,
+        };
+        collection
+            .ensure_unlocked()
+            .context("キーリングの鍵を開けられない")?;
+        let name = service_name(connection_id);
+        collection
+            .create_item(
+                &name,
+                attributes(&name),
+                secret.as_bytes(),
+                true, // 同じ属性の項目は置き換える
+                "text/plain",
+            )
+            .context("キーリングへキーを書けない")?;
+        Ok(())
+    }
+
+    pub fn delete(connection_id: &str) -> Result<()> {
+        let service = match connect() {
+            Ok(service) => service,
+            // 置き場が無ければ消す物も無い。
+            Err(error) if error.is::<KeychainUnavailable>() => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for item in find(&service, &service_name(connection_id))? {
+            item.ensure_unlocked()
+                .context("キーリングの鍵を開けられない")?;
+            item.delete().context("キーリングのキーを消せない")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SecretStore for Keychain {
+    fn contains(&self, connection_id: &str) -> Result<bool> {
+        secret_service_store::contains(connection_id)
+    }
+
+    fn get(&self, connection_id: &str) -> Result<Option<String>> {
+        secret_service_store::get(connection_id)
+    }
+
+    fn set(&self, connection_id: &str, secret: &str) -> Result<()> {
+        secret_service_store::set(connection_id, secret)
+    }
+
+    fn delete(&self, connection_id: &str) -> Result<()> {
+        secret_service_store::delete(connection_id)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 impl SecretStore for Keychain {
     fn contains(&self, _connection_id: &str) -> Result<bool> {
         Err(KeychainUnavailable.into())
@@ -188,6 +305,30 @@ impl SecretStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本物の Secret Service（GNOME キーリング）で書く → 有無 → 読む → 消す。デスクトップの
+    /// セッションが要るので既定では走らない: `cargo test -p acp_client -- --ignored keyring`。
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn the_linux_keyring_round_trips_a_key() {
+        let store = Keychain;
+        let id = format!("test-{}", std::process::id());
+        store.set(&id, "sk-test-1").expect("書ける");
+        assert!(store.contains(&id).expect("引ける"));
+        assert_eq!(
+            store.get(&id).expect("読める").as_deref(),
+            Some("sk-test-1")
+        );
+        store.set(&id, "sk-test-2").expect("置き換えられる");
+        assert_eq!(
+            store.get(&id).expect("読める").as_deref(),
+            Some("sk-test-2")
+        );
+        store.delete(&id).expect("消せる");
+        assert!(!store.contains(&id).expect("引ける"));
+        assert_eq!(store.get(&id).expect("読める"), None);
+    }
 
     #[test]
     fn the_memory_store_keeps_keys_per_connection() {

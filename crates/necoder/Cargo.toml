@@ -55,6 +55,13 @@ windows-sys.workspace = true
 [build-dependencies]
 embed-resource = "3.0.11"
 
+# Linux の窓口（Wayland / X11）。gpui_platform は既定でどちらも無効で、無いと起動直後に
+# 「At least one of the "wayland" or "x11" features must be enabled」で panic する。
+# 両方入れて実行時に選ばせる（WAYLAND_DISPLAY があれば Wayland・無ければ X11）。
+# target 限定なので mac / Windows のビルドは変わらない。
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
+
 # Dock / AppleScript の「終了」を ⌘Q と同じ確認へ回すフック（quit_hook.rs・O4）。
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
