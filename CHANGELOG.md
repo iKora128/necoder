@@ -5,6 +5,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+### Fixed
+
+- **Long model lists can be scrolled**: the model, effort, mode and agent menus above the input now stop at 320px tall and scroll, so every model an agent such as opencode offers can be picked. Long names no longer spill past the menu; they end with … and show in full on hover.
+
+### 日本語
+
+### 修正
+
+- **長いモデル一覧をスクロールして選べる**: 入力欄の上のモデル、思考量、モード、エージェントのメニューは、高さ 320px を超えるとスクロールするようになりました。opencode のように選択肢が多いエージェントでも、すべてのモデルを選べます。長い名前はメニューからはみ出さず、末尾を … で畳み、マウスを載せると全文を出します。
+
 ## [0.1.42] - 2026-12-03
 
 necoder now runs on Linux. Ubuntu 22.04+ and Debian 12+ (x86_64 and arm64) get a preview build with a one-line installer. You can also see and remove the phones connected to necoder, and Remote SSH folder uploads and deploy errors work better.
