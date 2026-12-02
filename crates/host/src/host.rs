@@ -1450,8 +1450,14 @@ fn list_files_local(root: &Path, limit: usize) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// remote watch のスナップショット: gitignore 準拠でファイルの (mtime_ns, len) を集める（`.git` は除外）。
-/// list_files_local と同じ走査で、差分検出のために mtime/len を持つ点だけ違う。
+/// フォルダの印（[`watch_snapshot`]）。中身の変化はファイルの側で拾うので、フォルダは「ある / ない」
+/// だけを見る（mtime を見ると、中のファイルが変わるたびに親のフォルダも重ねて知らせてしまう）。
+const WATCH_DIRECTORY_STAMP: (u128, u64) = (0, u64::MAX);
+
+/// remote watch のスナップショット: gitignore 準拠でファイルの (mtime_ns, len) と、フォルダの有無を
+/// 集める（`.git` と root 自身は除外）。list_files_local と同じ走査で、差分検出のために mtime/len を
+/// 持つ点だけ違う。フォルダも数えるのは、空のフォルダを作る・消す・移すだけの操作（ターミナルの
+/// `mkdir` / `rmdir` / `mv`）はファイルの一覧が変わらず、ツリーに知らせが届かなかったため。
 fn watch_snapshot(root: &Path) -> HashMap<PathBuf, (u128, u64)> {
     let mut snapshot = HashMap::new();
     let walker = WalkBuilder::new(root)
@@ -1466,6 +1472,12 @@ fn watch_snapshot(root: &Path) -> HashMap<PathBuf, (u128, u64)> {
             break;
         }
         let Ok(entry) = result else { continue };
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            if entry.depth() > 0 {
+                snapshot.insert(entry.into_path(), WATCH_DIRECTORY_STAMP);
+            }
+            continue;
+        }
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
@@ -6156,6 +6168,43 @@ mod tests {
     }
 
     static NEXT_TEST: AtomicU64 = AtomicU64::new(1);
+
+    /// 空のフォルダを作る・消す・移すだけの操作もツリーへ知らせる（ファイルの一覧は変わらない）。
+    /// 中のファイルが変わっただけでは、親のフォルダを重ねて知らせない。
+    #[test]
+    fn watch_reports_empty_folders_created_moved_and_removed() {
+        let root = scratch("watch-folders");
+        std::fs::create_dir_all(root.join("sample/output")).unwrap();
+        std::fs::write(root.join("sample/output/a.txt"), "a").unwrap();
+        let mut previous = watch_snapshot(&root);
+        let mut step = || {
+            let fresh = watch_snapshot(&root);
+            let mut changed = watch_diff(&previous, &fresh, &root);
+            changed.sort();
+            previous = fresh;
+            changed
+        };
+
+        // 階層を間違えて作る → 消して 1 つ上に作り直す（ターミナルでの実際の操作）。
+        std::fs::create_dir(root.join("sample/output/input")).unwrap();
+        assert_eq!(step(), vec![Path::new("sample/output/input").to_path_buf()]);
+        std::fs::rename(root.join("sample/output/input"), root.join("sample/input")).unwrap();
+        assert_eq!(
+            step(),
+            vec![
+                Path::new("sample/input").to_path_buf(),
+                Path::new("sample/output/input").to_path_buf(),
+            ]
+        );
+        std::fs::remove_dir(root.join("sample/input")).unwrap();
+        assert_eq!(step(), vec![Path::new("sample/input").to_path_buf()]);
+
+        // 中のファイルを書き換えても、知らせるのはそのファイルだけ。
+        std::fs::write(root.join("sample/output/a.txt"), "changed").unwrap();
+        assert_eq!(step(), vec![Path::new("sample/output/a.txt").to_path_buf()]);
+        assert!(step().is_empty(), "変化が無ければ何も知らせない");
+        let _removed = std::fs::remove_dir_all(&root);
+    }
 
     /// O37（G01）: 接続先の登録は config の末尾に足すだけ。同じ名前・書けない値は断り、元の行は触らない。
     #[test]
