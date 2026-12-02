@@ -317,17 +317,22 @@ impl Workspace {
         error: &anyhow::Error,
         cx: &mut Context<Self>,
     ) {
-        let failure = error
+        // 繋がった後、接続先にサーバを置けなかった（版ずれ・転送の破損・容量）。
+        let deploy_hint = error
+            .downcast_ref::<host::RemoteDeployError>()
+            .and_then(|deploy| deploy_failure_hint(deploy, host_name));
+        let ssh_hint = error
             .downcast_ref::<host::SshConnectError>()
-            .and_then(|connect| connect.failure);
-        let Some(failure) = failure else {
+            .and_then(|connect| connect.failure)
+            .map(|failure| ssh_failure_hint(failure, host_name));
+        let Some(hint) = deploy_hint.or(ssh_hint) else {
             self.push_toast(SharedString::from(format!("{error:#}")), self.accent(), cx);
             return;
         };
         let text = format!(
             "{}\n{}",
             i18n::t!("ssh.connect_failed", "host" => host_name),
-            ssh_failure_hint(failure, host_name)
+            hint
         );
         self.push_failure_toast(
             SharedString::from(text),
@@ -411,6 +416,24 @@ pub(crate) fn ssh_failure_hint(failure: host::SshFailure, host_name: &str) -> St
         SshFailure::Negotiation => "ssh.hint_negotiation",
     };
     i18n::t!(key, "host" => host_name)
+}
+
+/// 接続先にサーバを置けなかった時の、何をすればよいかの一言。知らない種類は `None`
+/// （呼び出し側が理由をそのまま出す）。
+pub(crate) fn deploy_failure_hint(error: &host::RemoteDeployError, host_name: &str) -> Option<String> {
+    use host::RemoteDeployFailure;
+    Some(match error.failure? {
+        RemoteDeployFailure::Version => i18n::t!(
+            "ssh.hint_deploy_version",
+            "actual" => error.detail.as_str(),
+            "expected" => error.expected.as_str()
+        ),
+        RemoteDeployFailure::Checksum => i18n::t!("ssh.hint_deploy_checksum", "host" => host_name),
+        RemoteDeployFailure::Decompress => {
+            i18n::t!("ssh.hint_deploy_decompress", "host" => host_name)
+        }
+        RemoteDeployFailure::Install => i18n::t!("ssh.hint_deploy_install", "host" => host_name),
+    })
 }
 
 /// 鍵のパスフレーズを訊かれた時の「毎回訊かれないために」の一言（O37・G04）。OpenSSH の問いは
@@ -1148,6 +1171,30 @@ mod tests {
             match &toast.action {
                 Some(ToastAction::OpenDetails { text, .. }) => {
                     assert!(text.contains("Permission denied (publickey)"), "{text}")
+                }
+                _ => panic!("全文を読める"),
+            }
+
+            // 置いたサーバの版ずれ: `exit code: 1` ではなく、両方の版と何をすればよいかを出す。
+            let mismatched = anyhow::Error::new(host::RemoteDeployError::parse(
+                "version 0.1.40 protocol=4",
+            ))
+            .context("SSH の接続に失敗");
+            workspace.report_ssh_failure("devbox", &mismatched, cx);
+            let toast = workspace.notifications.toasts.last().expect("知らせ");
+            assert!(
+                toast.text.contains("0.1.40 protocol=4")
+                    && toast.text.contains(&format!(
+                        "{} protocol={}",
+                        host::SERVER_VERSION,
+                        host::PROTOCOL_VERSION
+                    )),
+                "版ずれの案内: {}",
+                toast.text
+            );
+            match &toast.action {
+                Some(ToastAction::OpenDetails { text, .. }) => {
+                    assert!(text.contains("remote-server を置けない: version"), "{text}")
                 }
                 _ => panic!("全文を読める"),
             }

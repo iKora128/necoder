@@ -136,6 +136,66 @@ impl std::fmt::Display for SshConnectError {
 
 impl std::error::Error for SshConnectError {}
 
+/// 接続先に remote-server を置けなかった理由の種類（bootstrap の `NECODER-FAIL <種類>`）。
+/// 接続のトーストで案内を出し分ける（文言は GUI 側で i18n）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDeployFailure {
+    /// 送った gzip を展開できない（転送の途中で壊れた・接続先の容量不足）。
+    Decompress,
+    /// 受け取ったファイルの SHA-256 が送った値と違う。
+    Checksum,
+    /// `chmod` / 置き場への `mv` に失敗（容量・権限）。
+    Install,
+    /// 置いたサーバの版が、この necoder の期待する版と違う（同梱のサーバと本体の版ずれ）。
+    Version,
+}
+
+/// remote-server を置けなかった（bootstrap が `NECODER-FAIL` を書いた）。bootstrap は書いた直後に
+/// `exit 1` するので ssh も非 0 で終わるが、理由はこちらが正（ssh の終わり方で上書きしない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDeployError {
+    /// 知らない種類なら `None`（理由をそのまま見せる）。
+    pub failure: Option<RemoteDeployFailure>,
+    /// 種類の後ろに添えられた値（`Version` = 置いたサーバが答えた版・`Checksum` = 接続先で計算した値）。
+    pub detail: String,
+    /// この necoder が期待する版（`0.1.41 protocol=4` の形）。
+    pub expected: String,
+    reason: String,
+}
+
+impl RemoteDeployError {
+    /// `NECODER-FAIL ` の後ろ（`version 0.1.40 protocol=4` 等）から作る。
+    pub fn parse(reason: &str) -> Self {
+        let reason = reason.trim();
+        let (kind, detail) = reason.split_once(' ').unwrap_or((reason, ""));
+        let failure = match kind {
+            "gzip" => Some(RemoteDeployFailure::Decompress),
+            "checksum" => Some(RemoteDeployFailure::Checksum),
+            "install" => Some(RemoteDeployFailure::Install),
+            "version" => Some(RemoteDeployFailure::Version),
+            _ => None,
+        };
+        Self {
+            failure,
+            detail: detail.trim().to_string(),
+            expected: format!("{SERVER_VERSION} protocol={PROTOCOL_VERSION}"),
+            reason: reason.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for RemoteDeployError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "remote-server を置けない: {}", self.reason)?;
+        if self.failure == Some(RemoteDeployFailure::Version) {
+            write!(formatter, "（期待する版: {}）", self.expected)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RemoteDeployError {}
+
 /// 接続を確かめる（O37・G01）。server の配備はせず、`ssh <destination> true` を 1 回だけ走らせる
 /// （鍵のパスフレーズやホスト鍵の確認は askpass で訊く・10 秒で打ち切る）。
 /// 成功なら掛かった時間、失敗なら理由つきの [`SshConnectError`]（種類は [`SshFailure`]）。
@@ -232,7 +292,10 @@ fn bootstrap_script(preferred_server: &str, session: &str) -> String {
             .to_string(),
         "chmod 700 \"$f\" && mv -f \"$f\" \"$b\" || { printf \"NECODER-FAIL install\\n\"; exit 1; }"
             .to_string(),
-        "ok \"$b\" || { printf \"NECODER-FAIL version\\n\"; exit 1; }".to_string(),
+        // 版が違えば、置いたサーバが答えた版（動かなければそのエラー）の 1 行目を添える。
+        "ok \"$b\" || { printf \"NECODER-FAIL version %s\\n\" \"$(\"$b\" version 2>&1 | head -n 1)\"; \
+         exit 1; }"
+            .to_string(),
         // 検証に通ってから、今の版以外の古い server を消す（版が上がるたびに溜まって容量を食わない）。
         format!(
             "(cd \"$d/..\" && for e in */; do [ \"$e\" = \"{release}/\" ] || rm -rf -- \"$e\"; done) \
@@ -398,10 +461,9 @@ impl Connector for SshConnector {
                 continue;
             }
             if let Some(reason) = line.strip_prefix("NECODER-FAIL ") {
-                return Err(failure(
-                    &noise,
-                    &format!("remote-server を置けない: {reason}"),
-                ));
+                // `failure` を通すと、直後の `exit 1` で終わった ssh の終了コードが理由を上書きし、
+                // 画面に `exit code: 1` しか残らなかった。理由はこの行が正。
+                return Err(anyhow::Error::new(RemoteDeployError::parse(reason)));
             }
             remember_noise(&mut noise, line);
         };
@@ -879,6 +941,48 @@ mod tests {
         );
         assert!(!inner.contains('\n'), "csh は引用の中の改行を受け付けない");
         assert!(inner.contains("NECODER-HELLO") && inner.contains("proxy --session aaaa"));
+    }
+
+    /// 置けなかった理由（`NECODER-FAIL` の後ろ）を種類と添えた値に分ける。版ずれは、置いたサーバが
+    /// 答えた版と、この necoder が期待する版の両方を見せる（以前は `exit code: 1` だけだった）。
+    #[test]
+    fn deploy_failures_keep_their_reason() {
+        let version = RemoteDeployError::parse("version 0.1.40 protocol=4");
+        assert_eq!(version.failure, Some(RemoteDeployFailure::Version));
+        assert_eq!(version.detail, "0.1.40 protocol=4");
+        assert_eq!(
+            version.expected,
+            format!("{SERVER_VERSION} protocol={PROTOCOL_VERSION}")
+        );
+        let shown = version.to_string();
+        assert!(shown.contains("0.1.40 protocol=4") && shown.contains(&version.expected));
+
+        let checksum = RemoteDeployError::parse("checksum 9f86d081");
+        assert_eq!(checksum.failure, Some(RemoteDeployFailure::Checksum));
+        assert_eq!(checksum.detail, "9f86d081");
+        assert_eq!(
+            RemoteDeployError::parse("gzip").failure,
+            Some(RemoteDeployFailure::Decompress)
+        );
+        assert_eq!(
+            RemoteDeployError::parse("install").failure,
+            Some(RemoteDeployFailure::Install)
+        );
+        // 知らない種類（新しい bootstrap）は、理由をそのまま見せる。
+        let unknown = RemoteDeployError::parse("quota exceeded");
+        assert_eq!(unknown.failure, None);
+        assert!(unknown.to_string().contains("quota exceeded"));
+    }
+
+    /// 版ずれの行に、置いたサーバが答えた版を添えている（`version` の後ろが空にならない）。
+    #[test]
+    fn bootstrap_reports_the_version_the_placed_server_answered() {
+        let script = bootstrap_script("necoder-remote-server", &"a".repeat(64));
+        assert!(
+            script.contains("NECODER-FAIL version %s"),
+            "版ずれの行に値を添える: {script}"
+        );
+        assert!(script.contains("version 2>&1 | head -n 1"));
     }
 
     #[test]
