@@ -74,8 +74,8 @@ pub enum UpdateAction {
         /// .dmg アセットの browser_download_url。
         dmg_url: String,
     },
-    /// Windows（当面・WINDOWS-PORT §W6）: Release ページを既定ブラウザで開く。
-    /// zip の入れ替えは手動＝クリックが「必ず失敗する」形にはならない。
+    /// Windows（当面・WINDOWS-PORT §W6）/ Linux: Release ページを既定ブラウザで開く。
+    /// zip / tar.gz の入れ替えは手動＝クリックが「必ず失敗する」形にはならない。
     OpenReleasePage {
         /// リリースの html_url（人間向けページ）。
         html_url: String,
@@ -86,7 +86,8 @@ pub enum UpdateAction {
 ///
 /// - macOS: アプリ内更新（.dmg + `spctl` + `hdiutil`）。
 /// - Windows: Release ページを開くだけ（アプリ内適用は WINDOWS-PORT §W6 の残項目）。
-/// - それ以外（Linux 等）: **配布物が無い**ので確認自体をしない。
+/// - Linux: 同じく Release ページを開くだけ（tar.gz の入れ替えは `install.sh` の再実行・docs/INSTALL.md）。
+/// - それ以外: **配布物が無い**ので確認自体をしない。
 fn platform_update_route() -> Option<UpdateRoute> {
     // Dev.app は実行中の .app をリリース版で置き換えると LSEnvironment ごと消え、次の起動から常用の
     // データを共有してしまう。自動の確認も About のボタンも、経路が無い OS と同じく出さない。
@@ -96,7 +97,11 @@ fn platform_update_route() -> Option<UpdateRoute> {
     if cfg!(target_os = "macos") {
         Some(UpdateRoute::InAppDmg)
     } else if cfg!(target_os = "windows") {
-        Some(UpdateRoute::ReleasePage)
+        Some(UpdateRoute::ReleasePage {
+            asset_prefix: "necoder-windows-x64",
+        })
+    } else if cfg!(target_os = "linux") {
+        linux_asset_prefix().map(|asset_prefix| UpdateRoute::ReleasePage { asset_prefix })
     } else {
         None
     }
@@ -107,8 +112,19 @@ fn platform_update_route() -> Option<UpdateRoute> {
 pub enum UpdateRoute {
     /// .dmg アセットを探す（macOS）。
     InAppDmg,
-    /// Windows zip アセットの存在を確認して Release ページ URL を返す。
-    ReleasePage,
+    /// この OS 向けのアセット（名前が `asset_prefix` で始まる物）の存在を確認して Release ページ URL を返す。
+    /// Windows = `necoder-windows-x64`（zip / setup.exe）・Linux = `necoder-linux-<arch>`（tar.gz）。
+    ReleasePage { asset_prefix: &'static str },
+}
+
+/// Linux の配布物の名前（release.yml の linux ジョブが付ける `necoder-linux-<arch>.tar.gz`）。
+/// この CPU 向けが無い（例: x86_64 / aarch64 以外）なら None ＝更新確認をしない。
+fn linux_asset_prefix() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some("necoder-linux-x86_64"),
+        "aarch64" => Some("necoder-linux-arm64"),
+        _ => None,
+    }
 }
 
 /// `x.y.z` を比較して latest が current より新しいか（数値比較・桁欠けは 0 扱い）。
@@ -161,7 +177,7 @@ pub fn parse_latest_release(
         return None;
     }
     let assets = value.get("assets")?.as_array()?;
-    let asset_url = |predicate: fn(&str) -> bool| {
+    let asset_url = |predicate: &dyn Fn(&str) -> bool| {
         assets.iter().find_map(|asset| {
             let name = asset.get("name")?.as_str()?;
             if predicate(name) {
@@ -176,12 +192,12 @@ pub fn parse_latest_release(
     };
     let action = match route {
         UpdateRoute::InAppDmg => UpdateAction::InstallDmg {
-            dmg_url: asset_url(|name| name.ends_with(".dmg"))?,
+            dmg_url: asset_url(&|name| name.ends_with(".dmg"))?,
         },
-        UpdateRoute::ReleasePage => {
-            // Windows 版の zip（release.yml が付ける `necoder-windows-x64.zip`）が
-            // 付いているリリースだけ案内する。zip の無いリリースへ誘導しない。
-            asset_url(|name| name.contains("windows") && name.ends_with(".zip"))?;
+        UpdateRoute::ReleasePage { asset_prefix } => {
+            // この OS 向けの配布物（Windows = `necoder-windows-x64.zip`・Linux = `necoder-linux-<arch>.tar.gz`）が
+            // 付いているリリースだけ案内する。配布物の無いリリースへ誘導しない。
+            asset_url(&|name| name.starts_with(asset_prefix))?;
             UpdateAction::OpenReleasePage {
                 html_url: value.get("html_url")?.as_str()?.to_string(),
             }
@@ -456,7 +472,7 @@ mod tests {
     ///
     /// アプリ内適用（`.dmg` + `spctl` + `hdiutil`）は macOS 専用。Windows のチップは
     /// アプリ内適用ではなく **Release ページを開くだけ**の経路に必ず落ちること。
-    /// 配布物の無い Linux 等では確認自体をしない（チップも出ない）。
+    /// Linux も Release ページを開く経路（この CPU 向けの tar.gz があるリリースだけ）。
     /// **この期待は書いておかないと、うっかり有効化して初回リリースで踏む。**
     #[test]
     fn update_route_matches_what_the_platform_can_actually_apply() {
@@ -464,7 +480,17 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(route, Some(UpdateRoute::InAppDmg));
         } else if cfg!(target_os = "windows") {
-            assert_eq!(route, Some(UpdateRoute::ReleasePage));
+            assert_eq!(
+                route,
+                Some(UpdateRoute::ReleasePage {
+                    asset_prefix: "necoder-windows-x64"
+                })
+            );
+        } else if cfg!(target_os = "linux") {
+            assert_eq!(
+                route,
+                linux_asset_prefix().map(|asset_prefix| UpdateRoute::ReleasePage { asset_prefix })
+            );
         } else {
             assert_eq!(
                 route, None,
@@ -490,7 +516,8 @@ mod tests {
         "assets": [
             {"name": "SHA256SUMS", "browser_download_url": "https://example.com/sums"},
             {"name": "necoder.dmg", "browser_download_url": "https://example.com/necoder.dmg"},
-            {"name": "necoder-windows-x64.zip", "browser_download_url": "https://example.com/necoder-windows-x64.zip"}
+            {"name": "necoder-windows-x64.zip", "browser_download_url": "https://example.com/necoder-windows-x64.zip"},
+            {"name": "necoder-linux-x86_64.tar.gz", "browser_download_url": "https://example.com/necoder-linux-x86_64.tar.gz"}
         ]
     }"#;
 
@@ -514,11 +541,14 @@ mod tests {
         assert!(parse_latest_release(&no_dmg, "0.1.0", UpdateRoute::InAppDmg).is_none());
     }
 
+    const WINDOWS: UpdateRoute = UpdateRoute::ReleasePage {
+        asset_prefix: "necoder-windows-x64",
+    };
+
     /// Windows（当面）: zip 付きリリースだけ「Release ページを開く」チップを出す。
     #[test]
     fn release_page_route_requires_a_windows_zip() {
-        let update =
-            parse_latest_release(RELEASE_JSON, "0.1.0", UpdateRoute::ReleasePage).expect("新しい");
+        let update = parse_latest_release(RELEASE_JSON, "0.1.0", WINDOWS).expect("新しい");
         assert_eq!(update.version, "0.2.0");
         assert_eq!(
             update.action,
@@ -527,7 +557,20 @@ mod tests {
             }
         );
         // zip の無いリリース（Windows ビルドが無い）へは誘導しない。
-        let no_zip = RELEASE_JSON.replace("necoder-windows-x64.zip", "necoder-windows-x64.msix");
-        assert!(parse_latest_release(&no_zip, "0.1.0", UpdateRoute::ReleasePage).is_none());
+        let no_zip = RELEASE_JSON.replace("necoder-windows-x64.zip", "release-notes.txt");
+        assert!(parse_latest_release(&no_zip, "0.1.0", WINDOWS).is_none());
+    }
+
+    /// Linux: この CPU 向けの tar.gz が付いたリリースだけ案内する（arm64 版が無ければ arm64 には出さない）。
+    #[test]
+    fn release_page_route_requires_the_linux_tarball_for_this_cpu() {
+        let x86_64 = UpdateRoute::ReleasePage {
+            asset_prefix: "necoder-linux-x86_64",
+        };
+        let arm64 = UpdateRoute::ReleasePage {
+            asset_prefix: "necoder-linux-arm64",
+        };
+        assert!(parse_latest_release(RELEASE_JSON, "0.1.0", x86_64).is_some());
+        assert!(parse_latest_release(RELEASE_JSON, "0.1.0", arm64).is_none());
     }
 }

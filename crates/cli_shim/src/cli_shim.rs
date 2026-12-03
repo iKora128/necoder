@@ -6,8 +6,10 @@
 //! 不在なら .app を切り離して起動。`crates/necoder/src/cli.rs` 参照）。
 //!
 //! GUI（設定画面）と CLI（`necoder install-cli`）の両方から使うため GPUI 非依存。
-//! 設置先は `/usr/local/bin`（stock zsh の PATH に既定で載る場所。`~/.local/bin` は
-//! プロファイル編集が要るため見送り）。書き込めない時の管理者昇格は macOS のみ
+//! 設置先は mac が `/usr/local/bin`（stock zsh の PATH に既定で載る場所。`~/.local/bin` は
+//! プロファイル編集が要るため見送り）、Linux が `~/.local/bin`（XDG の利用者用の実行ファイル置き場。
+//! Ubuntu / Debian / Fedora は既定のログインシェルが PATH に足す＝sudo が要らない・2026-12-02）。
+//! 書き込めない時の管理者昇格は macOS のみ
 //! [`install_with_admin_prompt`]（osascript のパスワードダイアログ・Zed / VSCode と同型）。
 //! Windows は necoder が入れない（[`supported`] が false）。インストーラが `scripts/windows/ne.cmd` を
 //! necoder.exe の隣（PATH に入るインストール先）に置く。設定画面は PATH の `ne` の有無だけを見せる。
@@ -30,8 +32,30 @@ pub fn supported() -> bool {
 }
 
 /// 設置先ディレクトリ。PATH に既定で載っている場所であることが要件。
+///
+/// Linux は `/usr/local/bin` が root 専用で、mac のような昇格ダイアログも無いため
+/// `ne` の設置が permission denied で止まっていた（2026-12-02 Ubuntu 実機）。利用者の
+/// `~/.local/bin` に置けば昇格は要らない。HOME が分からない時だけ従来の場所。
 pub fn shim_dir() -> PathBuf {
-    PathBuf::from("/usr/local/bin")
+    shim_dir_for(
+        cfg!(target_os = "linux"),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+fn shim_dir_for(linux: bool, home: Option<PathBuf>) -> PathBuf {
+    match home {
+        Some(home) if linux && home.is_absolute() => home.join(".local").join("bin"),
+        _ => PathBuf::from("/usr/local/bin"),
+    }
+}
+
+/// 設置先が今の PATH に入っているか。Linux の `~/.local/bin` は、ログイン時に無かったフォルダだと
+/// `~/.profile` が足さないので、初めて作った直後はログインし直すまで `ne` が見つからない。
+pub fn shim_dir_on_path() -> bool {
+    let dir = shim_dir();
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|entry| entry == dir))
 }
 
 /// 設置先のフルパス（`/usr/local/bin/ne`）。
@@ -246,6 +270,26 @@ fn shell_quote(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Linux は利用者の `~/.local/bin`（sudo 不要）、mac は従来どおり `/usr/local/bin`。
+    #[test]
+    fn linux_installs_into_the_users_local_bin() {
+        // 絶対パスの形は OS で違う（Windows の CI で `/home/neko` は絶対パスにならない）ので、この OS の物で組む。
+        let home = std::env::temp_dir().join("neko");
+        assert_eq!(
+            shim_dir_for(true, Some(home.clone())),
+            home.join(".local").join("bin")
+        );
+        assert_eq!(
+            shim_dir_for(false, Some(PathBuf::from("/Users/neko"))),
+            PathBuf::from("/usr/local/bin")
+        );
+        assert_eq!(shim_dir_for(true, None), PathBuf::from("/usr/local/bin"));
+        assert_eq!(
+            shim_dir_for(true, Some(PathBuf::from("relative"))),
+            PathBuf::from("/usr/local/bin")
+        );
+    }
 
     /// Windows の `ne.cmd`（インストーラが置く）も、素通しのサブコマンドを同じ一覧で持つ。
     #[test]

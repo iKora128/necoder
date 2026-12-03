@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/iKora128/necoder)](https://github.com/iKora128/necoder/releases)
 [![CI](https://github.com/iKora128/necoder/actions/workflows/ci.yml/badge.svg)](https://github.com/iKora128/necoder/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 
 [**Download**](https://github.com/iKora128/necoder/releases) · [**Website**](https://necoder.com/en/) · [**日本語**](#日本語)
 
@@ -51,23 +51,23 @@ So necoder makes what agent-heavy development needs first-class in the editor co
 
 ## Install
 
-**macOS 13+ (Apple Silicon)**: download `necoder.dmg` from [Releases](https://github.com/iKora128/necoder/releases) and drag **necoder** into **Applications**. Builds are codesigned and notarized; the app self-updates from Releases (verifying the Apple signature before installing).
+Step-by-step for each OS, updates, uninstalling and where files live: **[docs/INSTALL.md](docs/INSTALL.md)**.
 
-To open necoder from Terminal, install the `ne` command from **Settings → Command line** (approve the standard macOS authentication prompt), then run `ne .`. It opens paths in the running necoder window; without one it launches the app.
+- **macOS 13+ (Apple Silicon)**: download `necoder.dmg` from [Releases](https://github.com/iKora128/necoder/releases/latest) and drag **necoder** into **Applications**. Signed, notarized and self-updating.
+- **Windows 10+ (x64)**: run `irm https://necoder.com/install.ps1 | iex` in PowerShell (no admin rights), or use `necoder-windows-x64-setup.exe` from Releases.
+- **Linux (Ubuntu 22.04+ / Debian 12+, x86_64 / arm64), preview**: run this in a terminal (no sudo):
 
-**Windows 10+ (x64)**: run this in PowerShell. It installs for your user only (no admin rights) into `%LOCALAPPDATA%\Programs\necoder`, with a Start menu entry, a desktop shortcut, **Open with necoder** in the Explorer context menu and `necoder` on PATH:
+  ```sh
+  cd "$(mktemp -d)" && wget -qO- "https://github.com/iKora128/necoder/releases/latest/download/necoder-linux-$(uname -m | sed s/aarch64/arm64/).tar.gz" | tar -xz && ./necoder/install.sh
+  ```
 
-```powershell
-irm https://necoder.com/install.ps1 | iex
-```
+  PDF, HTML preview and the Web tab open in your browser on Linux.
 
-Or download `necoder-windows-x64-setup.exe` from [Releases](https://github.com/iKora128/necoder/releases) and run it (same result, with checkboxes for each option). `necoder-windows-x64.zip` is the portable build: unzip and double-click `necoder.exe`. Uninstall from **Settings → Apps**; your settings and history stay in `%APPDATA%\necoder` and `%LOCALAPPDATA%\necoder`.
-
-If a browser-downloaded file shows **"Windows protected your PC"**, click **More info → Run anyway** (shown once, until the signed builds have built up reputation). The PowerShell one-liner does not trigger it. The app notifies you of new versions and opens the release page.
+To open necoder from a terminal, install the `ne` command from **Settings → Command line** (the Linux installer does it for you), then run `ne .`.
 
 For AI features, install and log in to the CLI of **any one** agent you like: Claude Code, Codex, GitHub Copilot, Qwen Code, OpenCode, Kimi CLI or Grok Build. Other ACP agents can be added in Settings. No agent is required: **Settings → AI Agents** shows which ones were found, and each one can be turned on or off. The first one that is ready becomes the default, and you can pick another. With every agent off, necoder works as a plain editor. The small helpers (AI commit message, `⌘I` inline edit, today's plan) use the default agent and work with Claude Code or Codex.
 
-Something broke? In-app **Help → Report a Bug** pre-fills an issue. Logs live in `~/Library/Application Support/necoder/logs/`, crash reports in `…/necoder/crashes/`.
+Something broke? In-app **Help → Report a Bug** pre-fills an issue. Where logs live on each OS: [docs/INSTALL.md](docs/INSTALL.md).
 
 ## First 10 minutes
 
@@ -109,6 +109,7 @@ To exercise the complete SSH path locally, `./scripts/test-remote-ssh-docker.sh`
 
 | What | Where |
 |---|---|
+| Install (macOS / Windows / Linux) | [`docs/INSTALL.md`](docs/INSTALL.md) |
 | User manual (Japanese) | [`docs/MANUAL.md`](docs/MANUAL.md) |
 | Milestones & acceptance criteria | [`docs/ROADMAP.md`](docs/ROADMAP.md) |
 | Architecture (crates, contracts) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
@@ -178,23 +179,23 @@ necoder は、エージェント中心の開発に要るものをエディタの
 
 ## インストール
 
-**macOS 13+(Apple Silicon)**: [Releases](https://github.com/iKora128/necoder/releases) から `necoder.dmg` を取得して **necoder** を Applications へ。署名/公証済み・アプリ内自動更新(適用前に Apple 署名を検証)。
+OS ごとの手順・アップデート・アンインストール・ファイルの置き場は **[docs/INSTALL.md](docs/INSTALL.md#necoder-のインストール)** にまとめています。
 
-ターミナルから開くには、設定 → コマンドライン で `ne` コマンドをインストール(macOS の認証を許可)して `ne .`。実行中の necoder があればそのウィンドウで開き、無ければアプリを起動します。
+- **macOS 13+(Apple Silicon)**: [Releases](https://github.com/iKora128/necoder/releases/latest) から `necoder.dmg` を取得して **necoder** を Applications へ。署名/公証済み・アプリ内自動更新。
+- **Windows 10+(x64)**: PowerShell で `irm https://necoder.com/install.ps1 | iex`(管理者権限は不要)。Releases の `necoder-windows-x64-setup.exe` でも入れられます。
+- **Linux(Ubuntu 22.04+ / Debian 12+・x86_64 / arm64)・プレビュー版**: ターミナルで次の 1 行(sudo は不要):
 
-**Windows 10+(x64)**: PowerShell で次の 1 行を実行。自分のユーザーだけに入り(管理者権限は不要)、置き場は `%LOCALAPPDATA%\Programs\necoder`。スタートメニュー・デスクトップのショートカット・エクスプローラの右クリック「necoder で開く」・PATH の `necoder` まで揃います:
+  ```sh
+  cd "$(mktemp -d)" && wget -qO- "https://github.com/iKora128/necoder/releases/latest/download/necoder-linux-$(uname -m | sed s/aarch64/arm64/).tar.gz" | tar -xz && ./necoder/install.sh
+  ```
 
-```powershell
-irm https://necoder.com/install.ps1 | iex
-```
+  Linux では PDF・HTML のプレビュー・Web タブはブラウザで開きます。
 
-[Releases](https://github.com/iKora128/necoder/releases) の `necoder-windows-x64-setup.exe` を実行しても同じです(項目ごとにチェックで選べます)。`necoder-windows-x64.zip` はポータブル版で、展開して `necoder.exe` をダブルクリックするだけで動きます。アンインストールは **設定 → アプリ** から。設定と履歴は `%APPDATA%\necoder` と `%LOCALAPPDATA%\necoder` に残ります。
-
-ブラウザで落としたファイルで **「Windows によって PC が保護されました」** と出たら、**詳細情報 → 実行** で起動できます(初回だけ・署名済みの版の評判が育つまで)。上の PowerShell の 1 行では出ません。新版はアプリ内通知からリリースページを開きます。
+ターミナルから開くには、設定 → コマンドライン で `ne` コマンドをインストールして `ne .`(Linux はインストール時に入ります)。
 
 AI 機能を使うには、好きなエージェントの CLI を**どれか 1 つ**入れてログインしてください。Claude Code・Codex・GitHub Copilot・Qwen Code・OpenCode・Kimi CLI・Grok Build に対応し、ほかの ACP エージェントも設定から足せます。どれも必須ではありません。**設定 → AI エージェント** で見つかったものが分かり、1 つずつオン/オフできます。既定のエージェントは使えるものから自動で選ばれ、自分で選び直すこともできます。全部オフにすれば普通のエディタとして使えます。コミットメッセージ生成・`⌘I` のインライン編集・今日の計画などの補助機能は既定のエージェントを使い、Claude Code か Codex で動きます。
 
-困ったら、アプリ内 **ヘルプ → バグを報告** で issue の下書きができます。ログは `~/Library/Application Support/necoder/logs/`、クラッシュレポートは `…/necoder/crashes/`。
+困ったら、アプリ内 **ヘルプ → バグを報告** で issue の下書きができます。OS ごとのログの置き場は [docs/INSTALL.md](docs/INSTALL.md#necoder-のインストール) にあります。
 
 ## 最初の10分
 
@@ -236,6 +237,7 @@ SSH 経路全体をローカルで試すには `./scripts/test-remote-ssh-docker
 
 | 何 | どこ |
 |---|---|
+| インストール(macOS / Windows / Linux) | [`docs/INSTALL.md`](docs/INSTALL.md#necoder-のインストール) |
 | 使い方マニュアル | [`docs/MANUAL.md`](docs/MANUAL.md) |
 | マイルストーンと受入条件 | [`docs/ROADMAP.md`](docs/ROADMAP.md) |
 | アーキテクチャ(crate 構成・契約) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |

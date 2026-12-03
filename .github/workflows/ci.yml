@@ -97,7 +97,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libzstd-dev libasound2-dev libfontconfig1-dev libssl-dev
+            libxcb1-dev libzstd-dev libasound2-dev libfontconfig1-dev libfreetype6-dev libssl-dev
       - name: Check（ビルド可否のみ）
         run: cargo check -p necoder
 

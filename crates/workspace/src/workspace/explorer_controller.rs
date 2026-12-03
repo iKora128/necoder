@@ -1375,9 +1375,15 @@ impl Workspace {
                     traffic_light_position: Some(point(px(13.0), px(13.0))),
                 }),
                 is_movable: crate::WINDOW_IS_MOVABLE,
+                // Linux は OS の titlebar を外して自前で描く（client_decorations.rs）。
+                window_decorations: crate::WINDOW_DECORATIONS,
+                window_background: crate::WINDOW_BACKGROUND,
+                // Linux のドックの名前とアイコン（necoder crate の desktop_entry.rs と突き合わせる）。
+                app_id: crate::window_app_id(),
                 ..Default::default()
             },
             move |window, cx| {
+                crate::identify_window(window);
                 // 新窓は DB を共有し、自分の行（新しい窓 ID）だけを書く。閉じたら閉じ印。
                 let persistence = Some(WindowPersistence {
                     window_id: storage

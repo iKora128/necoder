@@ -1248,6 +1248,7 @@ settings:
   cli_install_button: Install
   cli_uninstall_button: Remove
   cli_busy: Working…
+  cli_not_on_path: "%{dir} is not on your PATH yet. Log out and back in to use `ne`"
   cli_admin_prompt: necoder installs the ne command into /usr/local/bin.
   cli_admin_prompt_remove: necoder removes the ne command from /usr/local/bin.
   dev_bundle_shared_install: necoder Dev.app leaves this alone. This location is shared with your regular necoder, so change it from there.

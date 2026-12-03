@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-/// `necoder <cli|install-cli|uninstall-cli> …` を処理したら true（GUI は開かない）。
+/// `necoder <cli|install-cli|uninstall-cli|remote|register-desktop> …` を処理したら true（GUI は開かない）。
 /// 失敗は exit code 1（シェル/スクリプトから `&&` で繋げるように）。
 pub(crate) fn run() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -29,6 +29,10 @@ pub(crate) fn run() -> bool {
         Some("install-cli") => run_install(),
         Some("uninstall-cli") => run_uninstall(),
         Some("remote") => run_remote(&args[1..]),
+        // Linux の tar.gz の install.sh が呼ぶ: アプリ一覧・ドックの名前とアイコンを今すぐ登録する
+        // （GUI も起動のたびに同じことを裏で行う・desktop_entry.rs）。
+        #[cfg(target_os = "linux")]
+        Some("register-desktop") => crate::desktop_entry::install(),
         _ => return false,
     };
     if let Err(error) = result {
@@ -368,7 +372,8 @@ fn bundle_root(exe: &Path) -> Option<PathBuf> {
     .then(|| bundle.to_path_buf())
 }
 
-/// `necoder install-cli` — `ne` シムを /usr/local/bin へ設置（権限が無ければ sudo を案内）。
+/// `necoder install-cli` — `ne` シムを設置（mac は /usr/local/bin・Linux は ~/.local/bin。
+/// 権限が無ければ sudo を案内）。
 fn run_install() -> Result<()> {
     anyhow::ensure!(
         cli_shim::supported(),
@@ -382,6 +387,13 @@ fn run_install() -> Result<()> {
                 cli_shim::shim_path().display(),
                 binary.display()
             );
+            // Linux の ~/.local/bin だけの案内（mac の /usr/local/bin は既定の PATH に載る）。
+            if cfg!(target_os = "linux") && !cli_shim::shim_dir_on_path() {
+                println!(
+                    "{} が PATH に入っていません。ログインし直すと入ります（または PATH に足してください）",
+                    cli_shim::shim_dir().display()
+                );
+            }
             Ok(())
         }
         Err(error) if cli_shim::is_permission_error(&error) => {

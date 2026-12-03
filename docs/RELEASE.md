@@ -24,7 +24,8 @@ welcome・クラッシュ報告）は実装済み — ここに残っている�
 2. [ ] `Cargo.toml` の `[workspace.package] version` を上げる（唯一の出所。Info.plist へは
        bundle-mac.sh が注入・タグとの一致は release.yml が検証して不一致なら fail）
 3. [ ] `cargo test --workspace && cargo deny check` green を確認
-4. [ ] `git tag v<version> && git push origin v<version>` → CI が署名+公証済み dmg を Release に添付
+4. [ ] `git tag v<version> && git push origin v<version>` → CI が署名+公証済み dmg・Windows の zip / setup.exe・
+       Linux の `necoder-linux-{x86_64,arm64}.tar.gz`（`scripts/bundle-linux.sh`・Ubuntu 22.04 でビルド）を Release に添付
        し、本文を CHANGELOG から書き込む。公開後に本文を直すときは
        `scripts/release-notes.sh <version> | gh release edit v<version> --notes-file -`
 5. [ ] Release ページの自動生成 dmg を**実際に DL して**新規マシン相当（隔離属性つき）で開く:
@@ -44,4 +45,4 @@ welcome・クラッシュ報告）は実装済み — ここに残っている�
 - [ ] Homebrew cask（リリース済み dmg の sha256 が要るのでリリース後）
 - [ ] Intel (x86_64) mac ビルドの提供判断（現在は macos-15 = Apple Silicon のみ・最低 macOS 13 は `MACOSX_DEPLOYMENT_TARGET` で固定）
 - [ ] DMG の背景画像（現在は Applications リンクのみ）
-- [ ] Linux GUI ビルドの実機検証（CI の check-linux は continue-on-error のまま）
+- [ ] Linux GUI ビルドの実機検証（CI の check-linux は continue-on-error のまま）— 2026-12-02 実 Ubuntu 24.04 で起動・`cargo test --workspace` green。v0.1.42 から tar.gz をプレビュー版として配布（docs/INSTALL.md）。残は ROADMAP の Linux ビルド行（x86_64 実機・Wayland・.deb / AppImage）

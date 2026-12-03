@@ -1155,7 +1155,7 @@ impl Workspace {
         if let Ok(version) = std::env::var("NECODER_UPDATE_PROBE") {
             if !version.is_empty() {
                 // 経路も実 OS に合わせる（Windows 実機で「クリック → ブラウザ」まで確認できるように）。
-                let action = if cfg!(target_os = "windows") {
+                let action = if cfg!(any(target_os = "windows", target_os = "linux")) {
                     updater::UpdateAction::OpenReleasePage {
                         html_url: "https://github.com/iKora128/necoder/releases/latest".to_string(),
                     }

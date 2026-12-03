@@ -218,6 +218,26 @@ fn percent_encode(text: &str) -> String {
 /// （bug_report_url のクエリに含まれる）。`rundll32 url.dll,FileProtocolHandler` は
 /// シェルを介さず引数がそのまま渡り、既定ブラウザで開く。
 pub fn open_url(url: &str) -> anyhow::Result<()> {
+    // テストからは本物のブラウザを起こさない（開いた URL を記録するだけ）。2026-12-02 に Linux の
+    // テストが localhost の URL を開発者のブラウザへ実際に開いてしまったため。
+    #[cfg(test)]
+    {
+        OPENED_URLS.with(|opened| opened.borrow_mut().push(url.to_string()));
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    open_url_in_browser(url)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// テスト中に [`open_url`] へ渡された URL（ブラウザは起こさない）。
+    pub(crate) static OPENED_URLS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(not(test))]
+fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
     let (command, fixed_args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(target_os = "windows") {

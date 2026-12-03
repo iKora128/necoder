@@ -1772,7 +1772,7 @@ impl SettingsView {
     }
 
     /// 「コマンドライン」セクション。`ne <パス>` シムの状態表示と設置/削除
-    /// （VSCode の「Shell Command: Install 'code' command in PATH」相当・設置先は /usr/local/bin）。
+    /// （VSCode の「Shell Command: Install 'code' command in PATH」相当・設置先は mac が /usr/local/bin・Linux が ~/.local/bin）。
     fn cli_section(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.theme.clone();
         let accent = self.accent;
@@ -1862,6 +1862,25 @@ impl SettingsView {
                     ),
             )
             .child(self.pref_row(i18n::t!("settings.cli_row_label"), Some(sub), control))
+            // Linux の `~/.local/bin` はログイン時に無かったと PATH に入っていない（cli_shim::shim_dir_on_path）。
+            // mac は Finder 起動だと PATH が launchd の 4 つだけのことがあり、「ログインし直す」は当たらないので出さない。
+            .when(
+                cfg!(target_os = "linux")
+                    && self.cli_shim_target.is_some()
+                    && !cli_shim::shim_dir_on_path(),
+                |element| {
+                    element.child(
+                        div()
+                            .px(px(12.))
+                            .text_size(px(10.5))
+                            .text_color(self.theme.fg2)
+                            .child(SharedString::from(i18n::t!(
+                                "settings.cli_not_on_path",
+                                "dir" => cli_shim::shim_dir().display()
+                            ))),
+                    )
+                },
+            )
             .when_some(self.cli_shim_error.clone(), |element, error| {
                 element.child(
                     div()
@@ -3744,9 +3763,14 @@ impl SettingsView {
                 cx,
             ))
             // エージェントの作業中はスリープさせない（O13）。値は settings.json の `keep_awake`。
-            // 止める手段を持つ OS（mac の caffeinate / Windows の SetThreadExecutionState）だけに出す。
+            // 止める手段を持つ OS（mac の caffeinate / Windows の SetThreadExecutionState /
+            // Linux の systemd-inhibit）だけに出す。
             .when(
-                cfg!(any(target_os = "macos", target_os = "windows")),
+                cfg!(any(
+                    target_os = "macos",
+                    target_os = "windows",
+                    target_os = "linux"
+                )),
                 |group| {
                     group.child(self.segmented_row_with(
                         "keep_awake",
