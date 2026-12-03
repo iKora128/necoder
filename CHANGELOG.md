@@ -5,6 +5,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+### Added
+
+- **Copy the session ID**: right-click a thread tab and choose "Copy session ID". Paste it into `claude --resume` and similar commands to pick up the same conversation in a terminal.
+
+### 日本語
+
+### 追加
+
+- **セッション ID をコピー**: スレッドのタブを右クリックして「セッション ID をコピー」を選ぶと、エージェントのセッション ID をコピーできます。`claude --resume` などに貼れば、同じ会話をターミナルで続けられます。
+
 ## [0.1.42] - 2026-12-03
 
 necoder now runs on Linux. Ubuntu 22.04+ and Debian 12+ (x86_64 and arm64) get a preview build with a one-line installer. You can also see and remove the phones connected to necoder, and Remote SSH folder uploads and deploy errors work better.

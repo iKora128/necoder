@@ -242,6 +242,8 @@ agent:
   thread_menu_rename: Rename
   thread_menu_continue: Continue in a new session
   thread_menu_continue_tip: "Continue in a new session with the gist of this conversation"
+  thread_menu_copy_session_id: Copy session ID
+  thread_menu_copy_session_id_none: No session yet (it starts with your first message)
   thread_menu_close: Close
   handoff_note: Continuing in a new session. Your next message carries excerpts of the previous conversation
   handoff_divider: New session from here
