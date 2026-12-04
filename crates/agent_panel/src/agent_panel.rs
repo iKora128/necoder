@@ -20559,6 +20559,34 @@ PYEOF"#;
         );
         let _ = std::fs::remove_file(settings_path);
     }
+
+    /// セッション id のコピー: セッションがあれば全文を写す。セッションがまだ無いスレッドでは何も写さない。
+    #[gpui::test]
+    fn copying_the_session_id_needs_a_session(cx: &mut gpui::TestAppContext) {
+        let settings_path = init_test_settings(cx, "copy_session_id");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            assert!(!panel.copy_thread_session_id(active, cx));
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("before".to_string())
+        );
+        let session_id = "0f6c2a1e-1111-4a5b-9c8d-123456789abc";
+        panel.update(cx, |panel, cx| {
+            let active = panel.active;
+            panel.threads[active].acp_session_id = Some(session_id.into());
+            assert!(panel.copy_thread_session_id(active, cx));
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(session_id.to_string())
+        );
+        let _ = std::fs::remove_file(settings_path);
+    }
+
     /// 回帰: ストリーミング中、直近の問いがまだ見えている間に transcript が上下へ揺れない
     /// （2026-09-17）。`scroll_to_end` 直後の `logical_scroll_top` は末尾の番兵値（= 項目数）で、
     /// これを読んだ固定プロンプトが「問いは上に隠れた」と誤判定して 1 フレームおきに出没し、
