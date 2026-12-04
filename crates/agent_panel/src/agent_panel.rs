@@ -43,6 +43,14 @@ pub use attention::{thread_state_layers, wants_attention, AttentionCounts, State
 
 /// 画面に出ているスレッドを「見た」とするまでの時間（素通りでは未確認を消さない）。
 const VIEW_DWELL: std::time::Duration = std::time::Duration::from_millis(700);
+/// 選択ピルのメニューの高さの上限。超えた選択肢（opencode のモデル一覧など）はスクロールで選ぶ。
+const SELECTOR_MENU_MAX_HEIGHT: f32 = 320.;
+/// 選択ピルのメニューの幅の上限。長い名前は末尾を … で畳む。
+const SELECTOR_MENU_MAX_WIDTH: f32 = 320.;
+/// composer の選択ピルに出す値の幅の上限。
+const SELECTOR_PILL_MAX_WIDTH: f32 = 200.;
+/// これより長い選択肢の名前は、畳まれても読めるようツールチップに全文を出す。
+const SELECTOR_LABEL_TOOLTIP_CHARS: usize = 36;
 
 pub use chat::{snippet_around, ChatRow};
 pub use history::fresh_agent_sessions;
@@ -2475,6 +2483,8 @@ pub struct AgentPanel {
     transcript_focus: FocusHandle,
     /// スレッドタブ列の横スクロール（タブが増えても潰さず左右へ送れる。縦ホイールも横送りにマップ）。
     tabs_scroll: ScrollHandle,
+    /// 選択ピルのメニューの選択肢の縦スクロール（開いた時に選択中の行を見せる）。
+    selector_menu_scroll: ScrollHandle,
     /// スレッドの見せ方（Bar 横タブ / List 縦リスト。登録式・スイッチャで切替）。
     tabs_view: AgentTabsView,
     /// Fleet の作業ペインに埋め込まれている（＝自前のスレッドタブ行を描かない）。
@@ -3113,6 +3123,7 @@ PYEOF"#;
             transcript_top_item_seen: Cell::new(0),
             transcript_focus: cx.focus_handle(),
             tabs_scroll: ScrollHandle::new(),
+            selector_menu_scroll: ScrollHandle::new(),
             tabs_view: initial_tabs_view(&settings::get(cx).agent_tabs_view),
             embedded: false,
             prompt_context: std::collections::HashMap::new(),
@@ -6467,6 +6478,15 @@ PYEOF"#;
         if self.open_menu.is_some() && selector != Selector::Agent {
             self.refresh_login_fingerprint(cx);
         }
+        if self.open_menu.is_some() {
+            let current = self.selector_value(selector);
+            let selected = self
+                .selector_choices(selector, cx)
+                .iter()
+                .position(|option| option.value == current)
+                .unwrap_or(0);
+            self.selector_menu_scroll.scroll_to_item(selected);
+        }
         cx.notify();
     }
 
@@ -7085,7 +7105,13 @@ PYEOF"#;
             .when(selector == Selector::Agent, |element| {
                 element.child(agent_badge(&value, 12.))
             })
-            .child(value.clone())
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(SELECTOR_PILL_MAX_WIDTH))
+                    .truncate()
+                    .child(value.clone()),
+            )
             .when_some(connection, |element, connection| {
                 element.child(
                     div()
@@ -7138,7 +7164,8 @@ PYEOF"#;
             .bottom(px(24.)) // ピル（高さ ~20）の少し上に開く
             .when(align_right, |element| element.right(px(0.)))
             .when(!align_right, |element| element.left(px(0.)))
-            .w(px(180.))
+            .min_w(px(180.))
+            .max_w(px(SELECTOR_MENU_MAX_WIDTH))
             .bg(theme.bg2)
             .border_1()
             .border_color(theme.border)
@@ -7157,39 +7184,62 @@ PYEOF"#;
                 this.open_menu = None;
                 cx.notify();
             }))
-            .children(
-                options
-                    .into_iter()
-                    .enumerate()
-                    .map(|(option_index, option)| {
-                        // 一致判定は **value_id で**。表示名で比べると綴り違いで選択中が消える。
-                        let selected = option.value == current;
-                        div()
-                            .id(("selector-option", option_index))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .px(px(9.))
-                            .py(px(5.))
-                            .rounded(px(5.))
-                            .text_size(px(12.))
-                            .text_color(if selected { theme.fg0 } else { theme.fg1 })
-                            .cursor_pointer()
-                            .when(selected, |element| element.bg(theme.bg3))
-                            .hover(|style| style.bg(theme.bg3))
-                            // エージェント選択だけブランドバッジ付き（Mode/Model/Effort は文字のみ）
-                            .when(selector == Selector::Agent, |element| {
-                                element.child(agent_badge(&option.label, 14.))
-                            })
-                            .child(option.label.clone())
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _window, cx| {
-                                    cx.stop_propagation(); // ピルの toggle が再発火して開き直すのを防ぐ
-                                    this.select_option(selector, option.value.clone(), cx)
-                                }),
-                            )
-                    }),
+            .child(
+                div()
+                    .id("selector-options")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(SELECTOR_MENU_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.selector_menu_scroll)
+                    .children(
+                        options
+                            .into_iter()
+                            .enumerate()
+                            .map(|(option_index, option)| {
+                                // 一致判定は **value_id で**。表示名で比べると綴り違いで選択中が消える。
+                                let selected = option.value == current;
+                                let long =
+                                    option.label.chars().count() > SELECTOR_LABEL_TOOLTIP_CHARS;
+                                div()
+                                    .id(("selector-option", option_index))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .rounded(px(5.))
+                                    .text_size(px(12.))
+                                    .text_color(if selected { theme.fg0 } else { theme.fg1 })
+                                    .cursor_pointer()
+                                    .when(selected, |element| element.bg(theme.bg3))
+                                    .hover(|style| style.bg(theme.bg3))
+                                    // エージェント選択だけブランドバッジ付き（Mode/Model/Effort は文字のみ）
+                                    .when(selector == Selector::Agent, |element| {
+                                        element.child(agent_badge(&option.label, 14.))
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .child(option.label.clone()),
+                                    )
+                                    .when(long, |element| {
+                                        element.tooltip(Tooltip::text(
+                                            option.label.to_string(),
+                                            theme.clone(),
+                                        ))
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _window, cx| {
+                                            cx.stop_propagation(); // ピルの toggle が再発火して開き直すのを防ぐ
+                                            this.select_option(selector, option.value.clone(), cx)
+                                        }),
+                                    )
+                            }),
+                    ),
             )
             .with_animation(
                 "selector-menu",

@@ -9,11 +9,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Copy the session ID**: right-click a thread tab and choose "Copy session ID". Paste it into `claude --resume` and similar commands to pick up the same conversation in a terminal.
 
+### Fixed
+
+- **Long model lists can be scrolled**: the model, effort, mode and agent menus above the input now stop at 320px tall and scroll, so every model an agent such as opencode offers can be picked. Long names no longer spill past the menu; they end with … and show in full on hover.
+
 ### 日本語
 
 ### 追加
 
 - **セッション ID をコピー**: スレッドのタブを右クリックして「セッション ID をコピー」を選ぶと、エージェントのセッション ID をコピーできます。`claude --resume` などに貼れば、同じ会話をターミナルで続けられます。
+
+### 修正
+
+- **長いモデル一覧をスクロールして選べる**: 入力欄の上のモデル、思考量、モード、エージェントのメニューは、高さ 320px を超えるとスクロールするようになりました。opencode のように選択肢が多いエージェントでも、すべてのモデルを選べます。長い名前はメニューからはみ出さず、末尾を … で畳み、マウスを載せると全文を出します。
 
 ## [0.1.42] - 2026-12-03
 
