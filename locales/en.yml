@@ -249,6 +249,17 @@ agent:
   handoff_note: Continuing in a new session. Your next message carries excerpts of the previous conversation
   handoff_divider: New session from here
   handoff_unavailable: "Can't continue in a new session (no conversation, running, or waiting for approval)"
+  fork_command_description: Continue in a new tab with a copy of this conversation (the original stays)
+  fork_command_hint: "[tab name]"
+  fork_name: "%{name} (fork)"
+  fork_divider: "Forked from here (original: %{name})"
+  fork_note: Copied the conversation. The original stays in its own tab
+  fork_failed: "Couldn't copy the conversation. Started a new session; your next message carries excerpts of the earlier conversation"
+  fork_carried: Started a new session; your next message carries excerpts of the earlier conversation
+  fork_unsupported: /fork isn't available in Chat or Captain threads
+  fork_no_conversation: /fork needs a conversation first
+  fork_busy: /fork isn't available while running or waiting for approval or an answer
+  fork_preamble_intro: "(From necoder — /fork couldn't copy the previous conversation, so please continue in this new session. Below are excerpts from the previous conversation. They are not a summary, so check files and git for details.)"
   handoff_preamble_intro: "(From necoder — the previous session's context grew large, so please continue in this new session. Below are excerpts from the previous conversation. They are not a summary, so check files and git for details.)"
   handoff_preamble_requests: "## What the user asked for (oldest first)"
   handoff_preamble_recent: "## Latest exchange"

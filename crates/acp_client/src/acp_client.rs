@@ -2591,6 +2591,8 @@ pub struct SessionPreferences {
     /// エージェントが `loadSession` を広告していれば `session/load` で会話を引き継ぐ。広告が無い・
     /// 引き継ぎに失敗した場合は黙って新規セッションにする（SSH 切断・再起動からの復帰・2026-09-08）。
     pub resume: Option<String>,
+    /// Source session id for `/fork`; takes priority over `resume`.
+    pub fork: Option<String>,
     /// このセッションでエージェントへ渡す MCP サーバ（解決済み・[`mcp::resolve`] の結果）。
     /// **ACP では渡さない限りエージェントから MCP は 1 つも見えない** — エージェント側の
     /// 設定ファイルに登録してあっても、セッションには出てこない（`mcp` モジュール冒頭）。
@@ -2700,7 +2702,9 @@ pub async fn run_session_on(
                 pending: carried,
             } => {
                 restarts += 1;
+                // Reload the opened copy; forking again would make another copy.
                 preferences.resume = Some(session_id);
+                preferences.fork = None;
                 pending = carried;
             }
             Attempt::NeedsEnv => {
@@ -3040,8 +3044,74 @@ async fn run_session_attempt(
 
             let accepts_images = initialized.agent_capabilities.prompt_capabilities.image;
             let can_load = initialized.agent_capabilities.load_session;
-            let resume_id = preferences.resume.clone().filter(|_| can_load);
             let mut resumed_session = None;
+            let fork_source = preferences.fork.clone();
+            if let Some(source) = fork_source.as_ref() {
+                if initialized
+                    .agent_capabilities
+                    .session_capabilities
+                    .fork
+                    .is_none()
+                {
+                    eprintln!("ACP session/fork を広告していない（新規セッションで続行）");
+                } else {
+                    let mut may_retry_fork = !login_choices.is_empty();
+                    loop {
+                        let forked = connection
+                            .send_request(
+                                v1::ForkSessionRequest::new(source.clone(), &cwd)
+                                    .mcp_servers(mcp_servers.clone())
+                                    .meta(session_meta.clone()),
+                            )
+                            .block_task()
+                            .await;
+                        match forked {
+                            Ok(forked) => {
+                                let session = connection.attach_session(
+                                    v1::NewSessionResponse::new(forked.session_id)
+                                        .modes(forked.modes.clone())
+                                        .config_options(forked.config_options.clone())
+                                        .meta(forked.meta),
+                                    Vec::new(),
+                                )?;
+                                resumed_session =
+                                    Some((session, forked.modes, forked.config_options));
+                            }
+                            Err(error) if acp::is_incoming_transport_closed(&error) => {
+                                return Err(error)
+                            }
+                            Err(error) if may_retry_fork && is_auth_required(&error) => {
+                                may_retry_fork = false;
+                                if !wait_for_login(
+                                    &connection,
+                                    None,
+                                    &login_stderr,
+                                    &login_choices,
+                                    &mut *command_rx,
+                                    &mut deferred,
+                                    event_tx,
+                                )
+                                .await?
+                                {
+                                    return Ok(Attempt::Finished);
+                                }
+                                logged_in = true;
+                                continue;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "ACP session/fork に失敗（新規セッションで続行）: {error}"
+                                );
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            let resume_id = preferences
+                .resume
+                .clone()
+                .filter(|_| can_load && fork_source.is_none());
             if let Some(previous) = resume_id {
                 use futures::future::FutureExt as _;
                 // 未ログインで load を断られた時は、ログインしてから 1 回だけ読み直す（会話を失わない）。
@@ -4571,6 +4641,68 @@ for line in sys.stdin:
         );
     }
 
+    #[test]
+    fn a_restarted_fork_loads_the_copy_instead_of_forking_again() {
+        let agent = AGENT_THAT_MISSES_CONNECTORS
+            .replace(
+                r#""agentCapabilities": {"loadSession": True}"#,
+                r#""agentCapabilities": {"loadSession": True, "sessionCapabilities": {"fork": {}}}"#,
+            )
+            .replace("loaded = False\n", "loaded = False\nforks = []\n")
+            .replace(
+                "    elif method == \"session/load\":\n        loaded = True\n",
+                concat!(
+                    "    elif method == \"session/fork\":\n",
+                    "        forks.append(params[\"sessionId\"])\n",
+                    "        send({\"jsonrpc\": \"2.0\", \"id\": rid, \"result\": {\"sessionId\": \"s-fork\"}})\n",
+                    "    elif method == \"session/load\":\n",
+                    "        loaded = params[\"sessionId\"]\n",
+                ),
+            )
+            .replace(
+                r#"chunk(sid, "answer:" + text)"#,
+                r#"chunk(sid, "answer:%s forks=%s load=%s" % (text, ",".join(forks), loaded))"#,
+            );
+        assert!(agent.contains("session/fork") && agent.contains("forks=%s"));
+        super::CONNECTORS_EXPECTED_FOR_TEST.set(Some(true));
+        let preferences = SessionPreferences {
+            preset: super::preset::SessionPreset {
+                watch_connectors: true,
+                ..super::preset::SessionPreset::default()
+            },
+            fork: Some("source".into()),
+            ..SessionPreferences::default()
+        };
+        let Some((outcome, events)) =
+            run_fake_agent_until_session_ends(&agent, preferences, Some("続けて"))
+        else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        super::CONNECTORS_EXPECTED_FOR_TEST.set(None);
+        outcome.expect("正常に畳む");
+        let chunks: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::AgentChunk(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks, ["answer:続けて forks= load=s-fork"], "{events:?}");
+        let started: Vec<(&str, bool)> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::SessionStarted {
+                    session_id,
+                    resumed,
+                    ..
+                } => Some((session_id.as_str(), *resumed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [("s-fork", true), ("s-fork", true)], "{events:?}");
+    }
+
     /// Claude はスレッドのモデルで起こす（起こし直すたびに `/model fable` → `/model opus` が会話へ
     /// 積もらない）。Claude 以外・接続つき・既定のままのスレッドには何も足さない。
     #[test]
@@ -5673,7 +5805,8 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": params.get("protocolVersion", 1),
-            "agentCapabilities": {"loadSession": True},
+            "agentCapabilities": {"loadSession": True,
+                                  "sessionCapabilities": {"fork": {}}},
             "authMethods": [
                 {"id": "oauth", "name": "Log in with Google", "description": "x"},
                 {"id": "bad", "name": "Broken method"}]}})
@@ -5694,6 +5827,8 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-new"}})
     elif method == "session/load":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/fork":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-fork"}})
     elif method == "session/prompt":
         send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
 "#;
@@ -5884,6 +6019,39 @@ for line in sys.stdin:
             events
                 .iter()
                 .any(|event| matches!(event, AgentEvent::AuthLoginCompleted)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_fork_refused_for_login_is_retried_after_login() {
+        let preferences = SessionPreferences {
+            login_prompt: true,
+            fork: Some("sess-source".into()),
+            ..Default::default()
+        };
+        let Some((outcome, events)) =
+            drive_login_agent("session/fork", preferences, |event| match event {
+                AgentEvent::AuthRequired { .. } => {
+                    Ok(Some(SessionCommand::Authenticate("oauth".into())))
+                }
+                AgentEvent::SessionStarted { .. } => Err(()),
+                _ => Ok(None),
+            })
+        else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        outcome.expect("正常に終わる");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::SessionStarted {
+                    session_id,
+                    resumed: true,
+                    ..
+                } if session_id == "sess-fork"
+            )),
             "{events:?}"
         );
     }
@@ -6304,6 +6472,130 @@ for line in sys.stdin:
             chunks,
             vec!["order=initialize,session/new,session/prompt"],
             "{events:?}"
+        );
+    }
+
+    /// Replace `FORK_CAPS` and `FORK_FAILS` before use.
+    const AGENT_THAT_FORKS: &str = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+order = []
+source = None
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    order.append(method)
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid,
+              "result": {"protocolVersion": params.get("protocolVersion", 1),
+                         "agentCapabilities": {"loadSession": True,
+                                               "sessionCapabilities": FORK_CAPS}}})
+    elif method == "session/fork":
+        source = params.get("sessionId")
+        if FORK_FAILS:
+            send({"jsonrpc": "2.0", "id": rid,
+                  "error": {"code": -32602, "message": "Session source not found"}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "forked"}})
+    elif method in ("session/new", "session/load"):
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "fresh"}})
+    elif method == "session/prompt":
+        text = "order=" + ",".join(order) + " source=" + str(source)
+        send({"jsonrpc": "2.0", "method": "session/update",
+              "params": {"sessionId": params["sessionId"],
+                         "update": {"sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": text}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        sys.exit(0)
+"#;
+
+    fn fork_scenario(fork_advertised: bool, fork_fails: bool) -> Option<(String, bool, String)> {
+        let script = AGENT_THAT_FORKS
+            .replace(
+                "FORK_CAPS",
+                if fork_advertised {
+                    r#"{"fork": {}}"#
+                } else {
+                    "{}"
+                },
+            )
+            .replace("FORK_FAILS", if fork_fails { "True" } else { "False" });
+        let preferences = SessionPreferences {
+            fork: Some("source".to_string()),
+            resume: Some("previous".to_string()),
+            ..SessionPreferences::default()
+        };
+        let (outcome, events) =
+            run_fake_agent_until_session_ends(&script, preferences, Some("やあ"))?;
+        outcome.expect("セッションは正常終了する");
+        let (session_id, resumed) = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::SessionStarted {
+                    session_id,
+                    resumed,
+                    ..
+                } => Some((session_id.clone(), *resumed)),
+                _ => None,
+            })
+            .expect("SessionStarted が届く");
+        let reply = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::AgentChunk(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("エージェントの応答が届く");
+        Some((session_id, resumed, reply))
+    }
+
+    #[test]
+    fn fork_opens_a_copy_of_the_source_session() {
+        let Some((session_id, resumed, reply)) = fork_scenario(true, false) else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        assert_eq!(session_id, "forked");
+        assert!(resumed, "複製した会話は引き継いだ扱い");
+        assert_eq!(
+            reply,
+            "order=initialize,session/fork,session/prompt source=source"
+        );
+    }
+
+    #[test]
+    fn fork_falls_back_to_new_session_when_not_advertised() {
+        let Some((session_id, resumed, reply)) = fork_scenario(false, false) else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        assert_eq!(session_id, "fresh");
+        assert!(!resumed);
+        assert_eq!(
+            reply,
+            "order=initialize,session/new,session/prompt source=None"
+        );
+    }
+
+    #[test]
+    fn a_refused_fork_starts_a_new_session_without_loading() {
+        let Some((session_id, resumed, reply)) = fork_scenario(true, true) else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        assert_eq!(session_id, "fresh");
+        assert!(!resumed);
+        assert_eq!(
+            reply,
+            "order=initialize,session/fork,session/new,session/prompt source=source"
         );
     }
 
@@ -7239,6 +7531,7 @@ for line in sys.stdin:
             effort: Some("MAX".into()),
             options: Vec::new(),
             resume: None,
+            fork: None,
             mcp_servers: Vec::new(),
             preset: preset::SessionPreset::default(),
             replay_history: false,

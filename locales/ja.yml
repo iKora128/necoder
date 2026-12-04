@@ -250,6 +250,17 @@ agent:
   handoff_note: 新しいセッションで続けます。次の送信に前の会話の抜粋を付けます
   handoff_divider: ここから新しいセッション
   handoff_unavailable: 新しいセッションで続けられません（会話がない・実行中・承認待ち）
+  fork_command_description: 会話を複製した新しいタブで続ける（元の会話は残る）
+  fork_command_hint: "[タブの名前]"
+  fork_name: "%{name} (fork)"
+  fork_divider: "ここから fork（元: %{name}）"
+  fork_note: 会話を複製しました。元の会話は元のタブに残っています
+  fork_failed: 会話を複製できませんでした。新しいセッションで始め、次の送信に前の会話の抜粋を付けます
+  fork_carried: 新しいセッションで始め、次の送信に前の会話の抜粋を付けます
+  fork_unsupported: Chat と Captain のスレッドでは /fork を使えません
+  fork_no_conversation: まだ会話がないため /fork を使えません
+  fork_busy: 実行中・承認待ち・回答待ちのあいだは /fork を使えません
+  fork_preamble_intro: "（necoder より: /fork で前の会話を複製できなかったため、この新しいセッションで続きをお願いします。以下は前の会話の抜粋です。要約ではないので、細部はファイルや git の状態で確かめてください）"
   handoff_preamble_intro: "（necoder より: 前のセッションの文脈が大きくなったため、この新しいセッションで続きをお願いします。以下は前の会話の抜粋です。要約ではないので、細部はファイルや git の状態で確かめてください）"
   handoff_preamble_requests: "## 人が頼んだこと（古い順）"
   handoff_preamble_recent: "## 直近のやり取り"

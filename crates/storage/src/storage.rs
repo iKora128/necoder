@@ -1696,6 +1696,30 @@ impl Storage {
         })
     }
 
+    /// Appends turns in order, in one transaction.
+    pub fn insert_turns(&self, thread_id: &str, turns: Vec<(String, String)>) -> Result<()> {
+        let thread_id = thread_id.to_string();
+        let now = unix_ms();
+        self.run(move |conn| {
+            futures::executor::block_on(async {
+                conn.execute("BEGIN", ()).await.context("turns begin")?;
+                let outcome = async {
+                    for (role, content) in &turns {
+                        conn.execute(
+                            "INSERT INTO turns (thread_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+                            (thread_id.as_str(), role.as_str(), content.as_str(), now),
+                        )
+                        .await
+                        .context("turns の追記に失敗")?;
+                    }
+                    Ok(())
+                }
+                .await;
+                finish_transaction(conn, outcome).await
+            })
+        })
+    }
+
     /// 追記済みの turn の中身を書き換える（`turn_id` は [`Self::insert_turn`] が返した id）。
     /// 走っている途中で保存したシェルの結果（`!`・#37）を、終わった時に最終の形へ直すのに使う。
     pub fn update_turn(&self, turn_id: i64, content: &str) -> Result<()> {
@@ -4732,6 +4756,22 @@ mod tests {
                 ("agent".to_string(), "流します".to_string()),
             ]
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn turns_inserted_together_keep_their_order() {
+        let path = temp_db("insert_turns");
+        let _ = std::fs::remove_file(&path);
+        let storage = Storage::open(&path).unwrap();
+        let turns: Vec<(String, String)> = (0..300)
+            .map(|number| ("agent".to_string(), format!("回答{number}")))
+            .collect();
+        storage.insert_turns("t1", turns.clone()).unwrap();
+        storage.insert_turn("t1", "user", "続き").unwrap();
+        let mut expected = turns;
+        expected.push(("user".to_string(), "続き".to_string()));
+        assert_eq!(storage.load_recent_turns("t1", 1_000).unwrap(), expected);
         let _ = std::fs::remove_file(&path);
     }
 

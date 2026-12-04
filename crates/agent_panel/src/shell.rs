@@ -262,6 +262,12 @@ impl ShellRun {
 
     /// DB の turn から復元する。**走っている途中で保存した物は「中断」**として読む（necoder を
     /// 終了した・落ちた時の行）。読めなければ `None`。
+    pub(crate) fn copied(&self) -> Option<ShellRun> {
+        let mut copy = ShellRun::from_stored(&self.stored_content())?;
+        copy.pending = self.pending && !self.is_running();
+        Some(copy)
+    }
+
     pub(crate) fn from_stored(content: &str) -> Option<ShellRun> {
         let value: serde_json::Value = serde_json::from_str(content).ok()?;
         let text = |key: &str| SharedString::from(value[key].as_str().unwrap_or("").to_string());
@@ -1290,6 +1296,44 @@ mod tests {
     }
 
     #[test]
+    fn a_running_shell_run_is_copied_as_stopped() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run = ShellRun::running("cargo test", cancel, LiveOutput::default(), true);
+        let copy = crate::copy_entry(&Entry::Shell(Box::new(run)));
+        let Entry::Shell(copy) = copy else {
+            panic!("`!` の行のまま写す");
+        };
+        assert_eq!(copy.command.as_ref(), "cargo test");
+        assert!(!copy.is_running());
+        assert!(!copy.pending, "走っていた物は添えない");
+    }
+
+    #[test]
+    fn an_undelivered_shell_result_is_still_attached_after_a_copy() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut run = ShellRun::running("cargo test", cancel, LiveOutput::default(), true);
+        run.finish(Ok(UserCommandOutput {
+            status_code: Some(101),
+            stdout: CapturedOutput {
+                head: b"test result: FAILED\n".to_vec(),
+                tail: Vec::new(),
+                omitted: 0,
+            },
+            stderr: CapturedOutput::default(),
+            cancelled: false,
+        }));
+        assert!(run.pending);
+        let mut entry = Entry::Shell(Box::new(run));
+        let undelivered = [crate::copy_entry(&entry)];
+        assert!(pending_shell_attachment(&undelivered)
+            .is_some_and(|(block, _)| block.contains("test result: FAILED")));
+        if let Entry::Shell(run) = &mut entry {
+            run.pending = false;
+        }
+        assert!(pending_shell_attachment(&[crate::copy_entry(&entry)]).is_none());
+    }
+
+    #[test]
     fn a_shell_run_round_trips_through_storage_and_a_running_one_reads_as_interrupted() {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut run = ShellRun::running("cargo test", cancel, LiveOutput::default(), true);
@@ -1422,6 +1466,61 @@ mod tests {
             panel.threads[active].running = false;
             assert_eq!(prompt_text(&mut commands), "もう一度", "2 回目は添えない");
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_held_fork_prompt_marks_the_shell_result_delivered_only_when_sent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = Fixture::new(cx, "fork_hold");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.dest_cwd = Some(fixture.project());
+            let active = panel.active;
+            panel.threads[active]
+                .entries
+                .push(Entry::User("rope のバグを直して".into()));
+            panel.threads[active].acp_session_id = Some("source-session".into());
+            type_and_submit(panel, "!echo hi", cx);
+        });
+        cx.run_until_parked();
+        let mut commands = panel.update(cx, |panel, cx| {
+            panel.dest_cwd = None;
+            type_and_submit(panel, "/fork", cx);
+            let forked = panel.active;
+            panel.dest_cwd = Some(fixture.project());
+            let commands = attach_fake_session(panel, forked);
+            assert_eq!(panel.render_shell_chips(cx).len(), 1, "写した先でも添える");
+            type_and_submit(panel, "これを見て", cx);
+            panel.cancel_turn(forked, cx);
+            assert_eq!(
+                panel.render_shell_chips(cx).len(),
+                1,
+                "止めた発話では渡していない"
+            );
+            type_and_submit(panel, "これを見て", cx);
+            assert_eq!(
+                panel.render_shell_chips(cx).len(),
+                1,
+                "送るまでは渡していない"
+            );
+            panel.on_event(
+                forked,
+                AgentEvent::SessionStarted {
+                    session_id: "forked".into(),
+                    resumed: true,
+                    resumable: true,
+                    steerable: false,
+                },
+                cx,
+            );
+            assert!(panel.render_shell_chips(cx).is_empty(), "送ったら渡し済み");
+            commands
+        });
+        let prompt = prompt_text(&mut commands);
+        assert!(prompt.contains("<bash-stdout>hi</bash-stdout>"), "{prompt}");
+        assert!(prompt.ends_with("\nこれを見て"), "{prompt}");
     }
 
     /// 人の composer 以外の入口では `!` を解釈しない: スマホ（リモート管制）・`ne` / MCP・Captain の

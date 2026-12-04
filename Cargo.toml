@@ -82,7 +82,8 @@ tree-sitter-md = "=0.5.1"
 # 2.0 は wire schema(v1) 不変だが Rust API が breaking（AcpAgentConfig 化等）＝別途追従判断。
 # unstable_elicitation: エージェントが「選択肢付きの質問（4択等）」を出す仕組み（Elicitation）を
 # 使うため。**まだ unstable な API**（`cargo update` の 1.x 内でも変わりうる）＝追従はセットで見る。
-agent-client-protocol = { version = "1.3", features = ["unstable_elicitation"] }
+# unstable_session_fork: `session/fork` for `/fork` (also an unstable API).
+agent-client-protocol = { version = "1.3", features = ["unstable_elicitation", "unstable_session_fork"] }
 # 接続（issue #38 H3）: ACP の `providers/list|set|disable` と `agentCapabilities.providers` の型。Rust の
 # ACP crate 1.3 はこの feature を持たない（要求の型を送る口が無い）ので、型だけをスキーマ crate から引き、
 # 送るのは `UntypedMessage`。agent-client-protocol 1.3 が引いている版と同じ物を feature で開く（版を割らない）。
