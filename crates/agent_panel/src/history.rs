@@ -236,6 +236,20 @@ impl AgentPanel {
         )
     }
 
+    /// エージェント側のセッション id（`claude --resume` などに渡す値）。まだセッションが無ければ `None`。
+    pub fn thread_session_id(&self, index: usize) -> Option<&str> {
+        self.threads.get(index)?.acp_session_id.as_deref()
+    }
+
+    /// セッション id をクリップボードへ写す。セッションが無ければ何もせず `false`。
+    pub(crate) fn copy_thread_session_id(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(session_id) = self.thread_session_id(index).map(str::to_string) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(session_id));
+        true
+    }
+
     /// 「新しいセッションで続ける」を今使えるか: 会話があり、実行中・承認待ち・回答待ちでない。
     pub fn can_continue_in_new_session(&self, index: usize) -> bool {
         self.threads.get(index).is_some_and(|thread| {
@@ -373,6 +387,11 @@ impl AgentPanel {
         self.threads.get(index)?;
         let theme = self.theme.clone();
         let can_continue = self.can_continue_in_new_session(index);
+        let session_id = self.thread_session_id(index).map(str::to_string);
+        let session_id_tip = match &session_id {
+            Some(session_id) => session_id.clone(),
+            None => i18n::t!("agent.thread_menu_copy_session_id_none"),
+        };
         let item = |id: &'static str, label: String, enabled: bool| {
             div()
                 .id(id)
@@ -441,6 +460,23 @@ impl AgentPanel {
                         }
                         this.thread_menu = None;
                         this.continue_in_new_session(index, cx);
+                    }),
+                ),
+            )
+            .child(
+                item(
+                    "thread-menu-copy-session-id",
+                    i18n::t!("agent.thread_menu_copy_session_id"),
+                    session_id.is_some(),
+                )
+                .tooltip(Tooltip::text(session_id_tip, theme.clone()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        if this.copy_thread_session_id(index, cx) {
+                            this.close_thread_menu(cx);
+                        }
                     }),
                 ),
             )

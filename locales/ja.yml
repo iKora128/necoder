@@ -243,6 +243,8 @@ agent:
   thread_menu_rename: 名前を変更
   thread_menu_continue: 新しいセッションで続ける
   thread_menu_continue_tip: "今の会話の要点を付けて、新しいセッションで続けます"
+  thread_menu_copy_session_id: セッション ID をコピー
+  thread_menu_copy_session_id_none: まだセッションがありません（最初の送信で始まります）
   thread_menu_close: 閉じる
   handoff_note: 新しいセッションで続けます。次の送信に前の会話の抜粋を付けます
   handoff_divider: ここから新しいセッション
