@@ -277,6 +277,17 @@ fn previous_user_entry_index(entries: &[Entry], top_item: usize) -> Option<usize
         .rposition(|entry| matches!(entry, Entry::User(_)))
 }
 
+/// 固定プロンプトに出すユーザー発話。ビューポート先頭にかかっている回答を求めた指示を返す。
+/// 先頭のユーザー発話が上端で欠けていればその発話を、上端ちょうどに揃っていれば 1 つ前を返す。
+/// 発話が先頭を通るたびに帯が消えると、帯の高さぶん transcript が上下に揺れるため、帯を消すのは
+/// 会話の先頭まで戻ったときだけにする。
+fn pinned_user_entry_index(entries: &[Entry], top: ListOffset) -> Option<usize> {
+    if top.offset_in_item > px(0.) && matches!(entries.get(top.item_ix), Some(Entry::User(_))) {
+        return Some(top.item_ix);
+    }
+    previous_user_entry_index(entries, top.item_ix)
+}
+
 /// transcript の選択可能リージョンの同一性（エントリ index, そのエントリ内の連番）。
 /// タプル順 = 画面の上から下の順。1 エントリが markdown で複数ブロックに割れても選択が
 /// 破綻しないよう、エントリ index だけでなくブロックの連番まで見る。
@@ -2476,6 +2487,8 @@ pub struct AgentPanel {
     transcript_list: ListState,
     /// 設定から反映した（送信メッセージ, AI の返答本文）の文字サイズ。
     transcript_font_sizes: (f32, f32),
+    /// 設定 `agent_pinned_prompt` を反映した固定プロンプトの表示可否（変化時だけ再描画する）。
+    pinned_prompt_enabled: bool,
     /// 直近にレイアウトされたビューポート先頭の項目 index（[`Self::transcript_top_item`]）。
     transcript_top_item_seen: Cell<usize>,
     /// transcript 専用フォーカス。出力をドラッグした後の ⌘A / ⌘C を composer の選択状態から
@@ -2782,6 +2795,10 @@ impl AgentPanel {
                 panel.composer.update(cx, |composer, cx| {
                     composer.set_submit_on_enter(submit_on_enter, cx)
                 });
+                cx.notify();
+            }
+            if panel.pinned_prompt_enabled != settings.agent_pinned_prompt {
+                panel.pinned_prompt_enabled = settings.agent_pinned_prompt;
                 cx.notify();
             }
             // 接続・認証の環境を替えたら、まだ使っていない先張りを今の設定で張り直す（issue #38 H3）。
@@ -3120,6 +3137,7 @@ PYEOF"#;
             renaming: None,
             transcript_list,
             transcript_font_sizes: settings::get(cx).agent_font_sizes(),
+            pinned_prompt_enabled: settings::get(cx).agent_pinned_prompt,
             transcript_top_item_seen: Cell::new(0),
             transcript_focus: cx.focus_handle(),
             tabs_scroll: ScrollHandle::new(),
@@ -5455,6 +5473,20 @@ PYEOF"#;
             self.transcript_top_item_seen.set(top_item);
         }
         self.transcript_top_item_seen.get()
+    }
+
+    /// [`Self::transcript_top_item`] に、その項目の上端がどれだけ欠けているかを添えたもの。
+    /// 番兵の間は直前の項目の上端（欠けなし）として扱う。
+    fn transcript_top_offset(&self) -> ListOffset {
+        let top = self.transcript_list.logical_scroll_top();
+        if top.item_ix < self.transcript_list.item_count() {
+            self.transcript_top_item_seen.set(top.item_ix);
+            return top;
+        }
+        ListOffset {
+            item_ix: self.transcript_top_item_seen.get(),
+            offset_in_item: px(0.),
+        }
     }
 
     /// `logical_scroll_top` が番兵値のまま（= まだレイアウトされていない）か。
@@ -10341,34 +10373,35 @@ PYEOF"#;
         }
     }
 
-    /// 直近のユーザー発話（＝いまの問い）を transcript 上部に固定表示する帯。長い回答を
+    /// いま見ている位置の回答を求めたユーザー発話を transcript 上部に固定表示する帯。長い回答を
     /// スクロールしても「何を頼んだか」を見失わないための常設リマインダで、tail-follow で
     /// 空きがちな上部の余白も埋める。本文クリックで最新（回答の末尾）へスクロール、
-    /// ▸ で全文の展開/折り畳み。
+    /// ▸ で全文の展開/折り畳み。上へ遡っているときは、その位置の回答を求めた古い指示を出す
+    /// （最新の指示だけを出し続けると、遡った先の文脈を見失う）。設定 `agent_pinned_prompt` で
+    /// 帯ごと消せる。
     ///
     /// **既定は必ず 1 行**。`truncate()` は横あふれしか畳まないので、改行を含む問いはそのまま
     /// 行数ぶん帯が伸び、下の回答を画面外へ押し出していた（2026-09-11 報告）。畳みは
     /// [`flatten_digest_line`]（先頭行 + …）で行い、展開しても [`PINNED_PROMPT_MAX_HEIGHT`] で
     /// 頭打ちにする＝帯が回答を潰さないことを構造で保証する。
     fn render_pinned_prompt(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.pinned_prompt_enabled {
+            return None;
+        }
         let entries = &self.threads.get(self.active)?.entries;
         let last_user = entries
             .iter()
             .rposition(|entry| matches!(entry, Entry::User(_)))?;
-        // 直近の問いがビューポート上端より上に隠れている時だけ固定表示する。まだ見えている
-        // （＝上部に余白が無い短いスレッド）なら transcript の User エントリと重複させない。
-        let top_item = self.transcript_top_item();
-        if last_user >= top_item {
-            return None;
-        }
-        let prompt = match &entries[last_user] {
+        let pinned_user = pinned_user_entry_index(entries, self.transcript_top_offset())?;
+        let is_latest = pinned_user == last_user;
+        let prompt = match &entries[pinned_user] {
             Entry::User(text) => text.clone(),
             _ => return None,
         };
         let theme = self.theme.clone();
         let color = self.active_color();
         // 展開状態は transcript の User エントリと共有する（同じ 1 発話なので別々に持たない）。
-        let requested = self.is_input_expanded(last_user);
+        let requested = self.is_input_expanded(pinned_user);
         let (body, foldable) = pinned_prompt_body(&prompt, requested);
         let expanded = foldable && requested;
         Some(
@@ -10416,7 +10449,7 @@ PYEOF"#;
                             MouseButton::Left,
                             cx.listener(move |this, _, _window, cx| {
                                 cx.stop_propagation(); // 帯本体の「最新へ」を巻き込まない
-                                this.toggle_input(last_user, cx);
+                                this.toggle_input(pinned_user, cx);
                             }),
                         )
                 }))
@@ -10437,14 +10470,25 @@ PYEOF"#;
                         .child(body),
                 )
                 .tooltip(Tooltip::text(
-                    i18n::t!("agent.jump_to_latest"),
+                    if is_latest {
+                        i18n::t!("agent.jump_to_latest")
+                    } else {
+                        i18n::t!("agent.jump_to_prompt")
+                    },
                     theme.clone(),
                 ))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _window, cx| {
+                    cx.listener(move |this, _, _window, cx| {
                         cx.stop_propagation();
-                        this.transcript_list.scroll_to_end();
+                        if is_latest {
+                            this.transcript_list.scroll_to_end();
+                        } else {
+                            this.transcript_list.scroll_to(ListOffset {
+                                item_ix: pinned_user,
+                                offset_in_item: px(0.),
+                            });
+                        }
                         cx.notify();
                     }),
                 )
@@ -14148,7 +14192,7 @@ impl Render for AgentPanel {
                 })
             })
             .child(self.render_meta(active, cx))
-            // いまの問い（直近のユーザー発話）を上部に固定（長い回答でも見失わない・上部余白も埋める）。
+            // 先頭に見えている回答を求めたユーザー発話を上部に固定（長い回答でも見失わない）。
             .children(self.render_pinned_prompt(cx))
             // エージェントの実行プラン（あれば transcript 上部に常設・M12-9）。
             .children(self.render_plan())
@@ -16293,6 +16337,31 @@ PYEOF"#;
         assert_eq!(previous_user_entry_index(&entries, 2), Some(0));
         assert_eq!(previous_user_entry_index(&entries, 0), None);
         assert_eq!(previous_user_entry_index(&entries, usize::MAX), Some(2));
+    }
+
+    /// 固定プロンプトは、ビューポート先頭にかかる回答を求めた指示を出す。帯を消すのは会話の先頭に
+    /// 戻ったときだけで、発話が先頭を通っても帯は残る（上へ遡るほど、その位置の古い指示へ切り替わる）。
+    #[test]
+    fn pinned_prompt_follows_the_answer_at_the_viewport_top() {
+        let entries = vec![
+            Entry::User("first".into()),
+            Entry::Agent("answer".into()),
+            Entry::User("second".into()),
+            Entry::Agent("long answer".into()),
+        ];
+
+        let at = |item_ix: usize, offset: f32| ListOffset {
+            item_ix,
+            offset_in_item: px(offset),
+        };
+
+        assert_eq!(pinned_user_entry_index(&entries, at(3, 40.)), Some(2));
+        assert_eq!(pinned_user_entry_index(&entries, at(2, 10.)), Some(2));
+        assert_eq!(pinned_user_entry_index(&entries, at(2, 0.)), Some(0));
+        assert_eq!(pinned_user_entry_index(&entries, at(1, 0.)), Some(0));
+        assert_eq!(pinned_user_entry_index(&entries, at(0, 10.)), Some(0));
+        assert_eq!(pinned_user_entry_index(&entries, at(0, 0.)), None);
+        assert_eq!(pinned_user_entry_index(&entries, at(4, 0.)), Some(2));
     }
 
     /// message rail（O17）: 発話が 3 つ以上ある時だけ、発話ごとに印。位置はエントリの並びで割り、

@@ -63,6 +63,7 @@ agent:
   auto_prompt_source: "%{label}（%{source}）"
   jump_to_previous_user: 前の指示へ
   jump_to_latest: 最新へ
+  jump_to_prompt: この指示へ
   pill_agent: エージェント（どの AI で話すか）
   pill_agent_locked: エージェントは会話開始後に変更できません。別の AI を使うには新しいスレッドを作成してください
   pill_mode: 権限モード（編集・実行の許可レベル）
@@ -1083,6 +1084,8 @@ settings:
   pref_agent_auto_name: スレッドの自動命名
   pref_agent_prewarm: "エージェントを事前に起動"
   pref_agent_prewarm_sub: 送信前に接続して、モデルをすぐ選べるようにします
+  pref_agent_pinned_prompt: 固定プロンプト
+  pref_agent_pinned_prompt_sub: 上へスクロールしたとき、その位置の回答を求めた指示を上端に固定します
   pref_sound_done: 完了音
   pref_sound_waiting: 入力待ちの音
   pref_sound_volume: "通知音の音量（%）"

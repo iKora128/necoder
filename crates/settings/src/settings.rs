@@ -3624,6 +3624,14 @@ impl SettingsView {
                 cx,
             ))
             .child(self.toggle_row(
+                "agent_pinned_prompt",
+                4,
+                i18n::t!("settings.pref_agent_pinned_prompt"),
+                Some(i18n::t!("settings.pref_agent_pinned_prompt_sub")),
+                settings.agent_pinned_prompt,
+                cx,
+            ))
+            .child(self.toggle_row(
                 "update_check",
                 7,
                 i18n::t!("settings.pref_update_check"),

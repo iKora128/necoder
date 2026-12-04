@@ -9,6 +9,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Copy the session ID**: right-click a thread tab and choose "Copy session ID". Paste it into `claude --resume` and similar commands to pick up the same conversation in a terminal.
 
+### Changed
+
+- **Pinned prompt follows what you are reading**: when you scroll up through a long answer, the band at the top now shows the instruction that asked for the answer at the top of the view, not always the latest one. Click the band to jump to that instruction. Settings › Behavior & editor has "Pin the prompt" to turn the band off.
+
 ### Fixed
 
 - **Long model lists can be scrolled**: the model, effort, mode and agent menus above the input now stop at 320px tall and scroll, so every model an agent such as opencode offers can be picked. Long names no longer spill past the menu; they end with … and show in full on hover.
@@ -18,6 +22,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### 追加
 
 - **セッション ID をコピー**: スレッドのタブを右クリックして「セッション ID をコピー」を選ぶと、エージェントのセッション ID をコピーできます。`claude --resume` などに貼れば、同じ会話をターミナルで続けられます。
+
+### 変更
+
+- **固定プロンプトが読んでいる回答に追従**: 長い回答を上へスクロールすると、上部の帯が「最新の指示」ではなく「その位置の回答を求めた指示」に切り替わるようになりました。帯を押すとその指示へ移動します。設定 › 動作とエディタの「固定プロンプト」で帯を消せます。
 
 ### 修正
 
