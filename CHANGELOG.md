@@ -5,6 +5,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+## [0.1.43] - 2026-12-06
+
+Type `/fork` to copy a conversation into a new tab and try another approach, while the original stays as it was. You can also copy a thread's session ID to continue it in a terminal, and the pinned prompt now follows the answer you are reading.
+
 ### Added
 
 - **`/fork`**: type `/fork` (optionally followed by a tab name) in the input to copy the conversation into a new tab and continue there, like `/fork` in Claude Code. The original conversation stays in its own tab.
@@ -17,8 +21,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### Fixed
 
 - **Long model lists can be scrolled**: the model, effort, mode and agent menus above the input now stop at 320px tall and scroll, so every model an agent such as opencode offers can be picked. Long names no longer spill past the menu; they end with … and show in full on hover.
+- **Scrolling over the ＋context list stays in the list**: moving the wheel or trackpad over the ＋context suggestions no longer scrolls the conversation behind them, and a long list scrolls instead of cutting off its last items.
 
 ### 日本語
+
+`/fork` で会話を新しいタブに複製し、元の会話はそのままに別の案を試せるようになりました。スレッドのセッション ID をコピーしてターミナルで続けられるようになり、上部の固定プロンプトは読んでいる回答に合わせて切り替わります。
 
 ### 追加
 
@@ -32,6 +39,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### 修正
 
 - **長いモデル一覧をスクロールして選べる**: 入力欄の上のモデル、思考量、モード、エージェントのメニューは、高さ 320px を超えるとスクロールするようになりました。opencode のように選択肢が多いエージェントでも、すべてのモデルを選べます。長い名前はメニューからはみ出さず、末尾を … で畳み、マウスを載せると全文を出します。
+- **＋context の候補の上のスクロールが会話に漏れない**: 候補の上でホイールやトラックパッドを動かしても、裏の会話はスクロールしなくなりました。候補が多いときは、下の項目が切れずにスクロールで選べます。
 
 ## [0.1.42] - 2026-12-03
 
