@@ -274,7 +274,11 @@ impl AgentPanel {
         let Some(thread) = self.threads.get_mut(index) else {
             return false;
         };
-        let Some(preamble) = handoff_preamble(&thread.entries, &thread.touched_files) else {
+        let Some(preamble) = handoff_preamble(
+            &thread.entries,
+            &thread.touched_files,
+            &i18n::t!("agent.handoff_preamble_intro"),
+        ) else {
             return false;
         };
         // 自分で畳んだセッションの終わりを「切れました」と報告させない（通し番号を外す）。
@@ -286,6 +290,7 @@ impl AgentPanel {
         thread.session_resumable = false;
         thread.auth_required = false;
         thread.replay_pending = false;
+        thread.fork = None;
         thread.tokens_used = 0;
         thread.tokens_shown = 0.0;
         thread.plan.clear();
@@ -341,6 +346,136 @@ impl AgentPanel {
             return false;
         };
         self.continue_in_new_session(index, cx)
+    }
+
+    fn fork_unavailable_reason(&self, thread: &Thread) -> Option<String> {
+        if self.chat_mode || thread.seat.is_some() {
+            return Some(i18n::t!("agent.fork_unsupported"));
+        }
+        if !thread
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::User(_) | Entry::Agent(_)))
+        {
+            return Some(i18n::t!("agent.fork_no_conversation"));
+        }
+        if thread.running
+            || thread.pending_permission.is_some()
+            || thread.pending_elicitation.is_some()
+        {
+            return Some(i18n::t!("agent.fork_busy"));
+        }
+        None
+    }
+
+    pub(crate) fn fork_active_thread(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        let index = self.active;
+        let Some(source) = self.threads.get(index) else {
+            return;
+        };
+        if let Some(reason) = self.fork_unavailable_reason(source) {
+            if let Some(thread) = self.threads.get_mut(index) {
+                thread.session_note = Some(SharedString::from(reason));
+            }
+            cx.notify();
+            return;
+        }
+        let new_index = self.threads.len();
+        // 名前を付けた時と、元が手動の名前の時だけ「手動の名前」として守る
+        // （仮の名前のままなら、エージェントの会話名が当たる）。
+        let name_is_custom = name.is_some() || source.name_is_custom;
+        let name = match name {
+            Some(name) => name.to_string(),
+            None => i18n::t!("agent.fork_name", "name" => source.name.as_ref()),
+        };
+        let mut thread = Thread::empty(name, new_index);
+        thread.name_is_custom = name_is_custom;
+        // 「新しいセッションで続ける」の直後は今のセッションが空なので、fork せずにその前置きを
+        // 引き継ぐ。
+        let fork_source = if source.handoff_preamble.is_some() {
+            None
+        } else {
+            source
+                .fork
+                .as_ref()
+                .map(|fork| fork.source.clone())
+                .or_else(|| source.acp_session_id.clone())
+        };
+        let excerpts = || {
+            handoff_preamble(
+                &source.entries,
+                &source.touched_files,
+                &i18n::t!("agent.fork_preamble_intro"),
+            )
+        };
+        match fork_source {
+            Some(fork_source) => {
+                thread.fork = Some(PendingFork {
+                    source: fork_source,
+                    fallback: excerpts(),
+                    held: None,
+                });
+            }
+            None => {
+                thread.handoff_preamble = source.handoff_preamble.clone().or_else(excerpts);
+                thread.session_note = Some(SharedString::from(i18n::t!("agent.fork_carried")));
+            }
+        }
+        thread.agent = source.agent.clone();
+        thread.model = source.model.clone();
+        thread.effort = source.effort.clone();
+        thread.permission_mode = source.permission_mode.clone();
+        thread.options = source.options.clone();
+        thread.context = source.context.clone();
+        thread.touched_files = source.touched_files.clone();
+        thread.tokens_used = source.tokens_used;
+        thread.tokens_max = source.tokens_max;
+        thread.tokens_shown = source.tokens_used as f32;
+        thread.last_prompt = source.last_prompt.clone();
+        thread.entries = source.entries.iter().map(copy_entry).collect();
+        thread
+            .entries
+            .push(Entry::Notice(SharedString::from(i18n::t!(
+                "agent.fork_divider",
+                "name" => source.name.as_ref()
+            ))));
+        if let Some(storage) = self.storage.as_ref() {
+            let turns = thread
+                .entries
+                .iter()
+                .map(|entry| {
+                    let (role, content) = turn_from_entry(entry);
+                    (role.to_string(), content)
+                })
+                .collect();
+            match storage.insert_turns(&thread.id, turns) {
+                Ok(()) => thread.persisted_entries = thread.entries.len(),
+                Err(error) => eprintln!("fork した会話の本文を書けない: {error:#}"),
+            }
+        }
+        // 切り替える前に消す（でないと元のタブの下書きに「/fork」が残る）。
+        self.composer.update(cx, |composer, cx| composer.clear(cx));
+        if let Some(source) = self.threads.get_mut(index) {
+            source.draft.clear();
+        }
+        self.threads.push(thread);
+        self.persist_thread(new_index);
+        if name_is_custom {
+            self.persist_custom_name(new_index);
+        }
+        // 切り替える前に起こす（先張りが先に普通のセッションを開かないように）。
+        if let Some(cwd) = self.session_cwd(new_index) {
+            if let Ok((command_tx, serial, usage_key)) = self.start_session(new_index, cwd, cx) {
+                if let Some(thread) = self.threads.get_mut(new_index) {
+                    thread.command_tx = Some(command_tx);
+                    thread.session_serial = serial;
+                    thread.usage_key = Some(usage_key);
+                }
+            }
+        }
+        self.switch_thread(new_index, cx);
+        self.sync_running_registry(cx);
+        cx.notify();
     }
 
     /// タブ（一覧の行）の右クリックでメニューを開く。**アクティブなタブは変えない**。
@@ -550,7 +685,11 @@ pub(crate) fn entries_from_replay(items: Vec<ReplayItem>, omitted: usize) -> Vec
 /// 「新しいセッションで続ける」の前置き。**要約しない** — 人が頼んだこと（直近 8 件）・直近のやり取り
 /// （人の発話とエージェントの本文を 6 件）・このスレッドで編集したファイルを、それぞれ長さを切って
 /// 並べる。最後に「今回の依頼」の見出しを置き、その後ろに人の新しい発話が続く。会話が無ければ `None`。
-pub(crate) fn handoff_preamble(entries: &[Entry], touched_files: &[PathBuf]) -> Option<String> {
+pub(crate) fn handoff_preamble(
+    entries: &[Entry],
+    touched_files: &[PathBuf],
+    intro: &str,
+) -> Option<String> {
     let requests: Vec<&SharedString> = entries
         .iter()
         .filter_map(|entry| match entry {
@@ -568,7 +707,7 @@ pub(crate) fn handoff_preamble(entries: &[Entry], touched_files: &[PathBuf]) -> 
     if requests.is_empty() && recent.is_empty() {
         return None;
     }
-    let mut text = i18n::t!("agent.handoff_preamble_intro");
+    let mut text = intro.to_string();
     text.push_str("\n\n");
     if !requests.is_empty() {
         text.push_str(&i18n::t!("agent.handoff_preamble_requests"));
@@ -698,8 +837,8 @@ mod tests {
     /// 入れない）・編集したファイル。長い本文は両端を残して切る。会話が無ければ作らない。
     #[test]
     fn handoff_preamble_quotes_requests_and_the_latest_exchange() {
-        assert!(handoff_preamble(&[], &[]).is_none());
-        assert!(handoff_preamble(&[Entry::Notice("区切り".into())], &[]).is_none());
+        assert!(handoff_preamble(&[], &[], "intro").is_none());
+        assert!(handoff_preamble(&[Entry::Notice("区切り".into())], &[], "intro").is_none());
 
         let mut entries = Vec::new();
         for number in 1..=10 {
@@ -719,7 +858,7 @@ mod tests {
         let long_answer = format!("結論の前置き{}最後の結論", "あ".repeat(3_000));
         entries.push(Entry::Agent(long_answer.into()));
         let touched = vec![PathBuf::from("/repo/src/rope.rs")];
-        let preamble = handoff_preamble(&entries, &touched).expect("会話がある");
+        let preamble = handoff_preamble(&entries, &touched, "intro").expect("会話がある");
 
         // 人が頼んだことは直近 8 件だけ・古い順。
         assert!(!preamble.contains("1. 依頼1\n"));
@@ -960,6 +1099,369 @@ mod tests {
             Ok(SessionCommand::Prompt(prompt)) => assert_eq!(prompt, "もう一つ"),
             other => panic!("前置きの無い prompt を期待: {other:?}"),
         }
+        std::fs::remove_dir_all(&root).expect("片付けられる");
+    }
+
+    fn give_conversation(thread: &mut Thread) {
+        thread.name = "rope".into();
+        thread.entries = vec![
+            Entry::User("rope のバグを直して".into()),
+            Entry::Step {
+                id: Some("tool-1".into()),
+                tool: "Read rope.rs".into(),
+                args: "src/rope.rs".into(),
+                result: Some("fn insert() {}".into()),
+                result_lines: 1,
+                diffs: Vec::new(),
+                parent: None,
+            },
+            Entry::Agent("境界を直しました。".into()),
+        ];
+        thread.acp_session_id = Some("source-session".into());
+        thread.model = "opus".into();
+        thread.tokens_used = 42_000;
+    }
+
+    fn set_composer(panel: &mut AgentPanel, text: &str, cx: &mut Context<AgentPanel>) {
+        panel
+            .composer
+            .update(cx, |composer, cx| composer.set_plain_text(text, cx));
+    }
+
+    fn composer_text(panel: &AgentPanel, cx: &App) -> String {
+        panel.composer.read(cx).plain_text()
+    }
+
+    #[gpui::test]
+    fn fork_opens_a_copy_in_a_new_tab_and_keeps_the_original(cx: &mut gpui::TestAppContext) {
+        let (panel, cx, root) = panel_with_temp_settings(cx, "fork");
+        let storage = storage::Storage::open(&root.join("necoder.db")).expect("DB を開ける");
+        panel.update_in(cx, |panel, _window, cx| {
+            panel.storage = Some(storage.clone());
+            panel.storage_scope = Some("scope".into());
+            let source = panel.active;
+            give_conversation(&mut panel.threads[source]);
+            let tabs = panel.threads.len();
+
+            set_composer(panel, "/fork 別案", cx);
+            panel.submit(cx);
+            assert_eq!(panel.threads.len(), tabs + 1);
+            let forked = panel.active;
+            assert_ne!(forked, source);
+            assert_eq!(composer_text(panel, cx), "");
+            assert_eq!(panel.threads[source].draft, "", "元のタブに /fork を残さない");
+            {
+                let thread = &panel.threads[forked];
+                assert_eq!(thread.name.as_ref(), "別案");
+                let fork = thread.fork.as_ref().expect("複製を待つ");
+                assert_eq!(fork.source, "source-session");
+                assert!(fork
+                    .fallback
+                    .as_deref()
+                    .is_some_and(|fallback| fallback.contains("rope のバグを直して")));
+                assert_eq!(thread.acp_session_id, None);
+                assert!(thread.handoff_preamble.is_none());
+                assert_eq!(thread.model.as_ref(), "opus");
+                assert_eq!(thread.tokens_used, 42_000);
+                assert_eq!(
+                    plain(&thread.entries[..3]),
+                    plain(&panel.threads[source].entries)
+                );
+                assert!(
+                    matches!(&thread.entries[1], Entry::Step { args, .. } if args.as_ref() == "src/rope.rs"),
+                    "ツールの引数と結果も写す"
+                );
+                assert!(matches!(thread.entries.last(), Some(Entry::Notice(_))));
+                assert_eq!(thread.persisted_entries, thread.entries.len());
+            }
+            assert_eq!(
+                panel.threads[source].acp_session_id.as_deref(),
+                Some("source-session")
+            );
+            assert_eq!(panel.threads[source].entries.len(), 3);
+
+            panel.on_event(
+                forked,
+                AgentEvent::SessionStarted {
+                    session_id: "forked-session".into(),
+                    resumed: true,
+                    resumable: true,
+                    steerable: false,
+                },
+                cx,
+            );
+            let thread = &panel.threads[forked];
+            assert!(thread.fork.is_none(), "開けたら下ろす");
+            assert_eq!(thread.acp_session_id.as_deref(), Some("forked-session"));
+            assert!(thread.handoff_preamble.is_none());
+            assert!(
+                !thread.usage.needs_stored_total(),
+                "複製した会話のコストは 0 から数える"
+            );
+            assert_eq!(
+                thread.session_note.as_deref(),
+                Some(i18n::t!("agent.fork_note").as_str())
+            );
+            let id = thread.id.clone();
+            let turns = storage.load_recent_turns(&id, 10).expect("読める");
+            assert_eq!(turns.len(), 4, "本文と区切りを DB に書く: {turns:?}");
+            assert_eq!(turns[0], ("user".into(), "rope のバグを直して".into()));
+            assert!(storage
+                .load_custom_named_threads()
+                .expect("読める")
+                .contains(&id));
+            assert!(storage
+                .load_thread_sessions()
+                .expect("読める")
+                .contains(&(id, "forked-session".to_string())));
+        });
+        std::fs::remove_dir_all(&root).expect("片付けられる");
+    }
+
+    #[gpui::test]
+    fn fork_is_refused_without_a_conversation_while_running_and_in_chat_or_a_seat(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (panel, cx, root) = panel_with_temp_settings(cx, "fork_refused");
+        panel.update_in(cx, |panel, _window, cx| {
+            let index = panel.active;
+            let tabs = panel.threads.len();
+            let refused = |panel: &mut AgentPanel, cx: &mut Context<AgentPanel>, key: &str| {
+                set_composer(panel, "/fork", cx);
+                panel.submit(cx);
+                assert_eq!(panel.threads.len(), tabs, "{key}: タブを増やさない");
+                assert_eq!(panel.active, index);
+                assert_eq!(composer_text(panel, cx), "/fork", "{key}: 入力を残す");
+                assert_eq!(
+                    panel.threads[index].session_note.as_deref(),
+                    Some(i18n::t!(key).as_str())
+                );
+            };
+
+            panel.threads[index].entries.clear();
+            panel.threads[index].acp_session_id = Some("prewarmed".into());
+            refused(panel, cx, "agent.fork_no_conversation");
+
+            give_conversation(&mut panel.threads[index]);
+            panel.threads[index].running = true;
+            refused(panel, cx, "agent.fork_busy");
+            panel.threads[index].running = false;
+
+            panel.threads[index].seat = Some(SeatPolicy {
+                id: "captain",
+                mcp_servers: Vec::new(),
+                allowed_tools: Vec::new(),
+                denied_notice: String::new(),
+                violation_notice: String::new(),
+            });
+            refused(panel, cx, "agent.fork_unsupported");
+            panel.threads[index].seat = None;
+
+            panel.chat_mode = true;
+            refused(panel, cx, "agent.fork_unsupported");
+        });
+        std::fs::remove_dir_all(&root).expect("片付けられる");
+    }
+
+    #[gpui::test]
+    fn fork_carries_the_conversation_when_there_is_nothing_to_copy(cx: &mut gpui::TestAppContext) {
+        let (panel, cx, root) = panel_with_temp_settings(cx, "fork_carry");
+        panel.update_in(cx, |panel, _window, cx| {
+            let source = panel.active;
+            give_conversation(&mut panel.threads[source]);
+
+            set_composer(panel, "/fork", cx);
+            panel.submit(cx);
+            let first = panel.active;
+            assert_eq!(panel.threads[first].name.as_ref(), "rope (fork)");
+            set_composer(panel, "/fork", cx);
+            panel.submit(cx);
+            let second = panel.active;
+            assert_ne!(second, first);
+            assert_eq!(
+                panel.threads[second]
+                    .fork
+                    .as_ref()
+                    .map(|fork| fork.source.as_str()),
+                Some("source-session")
+            );
+
+            panel.on_event(
+                second,
+                AgentEvent::SessionStarted {
+                    session_id: "fresh".into(),
+                    resumed: false,
+                    resumable: true,
+                    steerable: false,
+                },
+                cx,
+            );
+            let thread = &panel.threads[second];
+            assert_eq!(
+                thread.session_note.as_deref(),
+                Some(i18n::t!("agent.fork_failed").as_str())
+            );
+            let preamble = thread.handoff_preamble.as_deref().expect("抜粋を付ける");
+            assert!(preamble.contains("rope のバグを直して"));
+
+            panel.switch_thread(source, cx);
+            assert!(panel.continue_in_new_session(source, cx));
+            panel.threads[source].acp_session_id = Some("empty-session".into());
+            let handed_off = panel.threads[source].handoff_preamble.clone();
+            set_composer(panel, "/fork", cx);
+            panel.submit(cx);
+            let carried = panel.active;
+            let thread = &panel.threads[carried];
+            assert!(thread.fork.is_none());
+            assert_eq!(thread.handoff_preamble, handed_off);
+            assert_eq!(
+                thread.session_note.as_deref(),
+                Some(i18n::t!("agent.fork_carried").as_str())
+            );
+        });
+        std::fs::remove_dir_all(&root).expect("片付けられる");
+    }
+
+    #[gpui::test]
+    fn a_message_sent_before_the_fork_opens_waits_for_the_outcome(cx: &mut gpui::TestAppContext) {
+        let (panel, cx, root) = panel_with_temp_settings(cx, "fork_hold");
+        let (command_tx, mut command_rx) = mpsc::unbounded::<SessionCommand>();
+        panel.update_in(cx, |panel, _window, cx| {
+            let source = panel.active;
+            give_conversation(&mut panel.threads[source]);
+            let open_fork = |panel: &mut AgentPanel, cx: &mut Context<AgentPanel>| {
+                panel.switch_thread(source, cx);
+                panel.dest_cwd = None;
+                set_composer(panel, "/fork", cx);
+                panel.submit(cx);
+                let forked = panel.active;
+                panel.dest_cwd = Some(root.clone());
+                panel.threads[forked].command_tx = Some(command_tx.clone());
+                set_composer(panel, "B で試して", cx);
+                panel.submit(cx);
+                assert!(panel.threads[forked].running);
+                forked
+            };
+            let started = |resumed: bool| AgentEvent::SessionStarted {
+                session_id: format!("opened-{resumed}"),
+                resumed,
+                resumable: true,
+                steerable: false,
+            };
+
+            let forked = open_fork(panel, cx);
+            assert!(command_rx.try_recv().is_err(), "開くまで送らない");
+            panel.on_event(forked, started(false), cx);
+            let prompt = match command_rx.try_recv() {
+                Ok(SessionCommand::Prompt(prompt)) => prompt,
+                other => panic!("抜粋付きの prompt を期待: {other:?}"),
+            };
+            assert!(prompt.starts_with(&i18n::t!("agent.fork_preamble_intro")));
+            assert!(prompt.contains("rope のバグを直して"));
+            assert!(prompt.ends_with("B で試して"));
+            assert_eq!(
+                prompt.matches("B で試して").count(),
+                1,
+                "送る発話は抜粋に入らない"
+            );
+            let thread = &panel.threads[forked];
+            assert!(thread.handoff_preamble.is_none(), "抜粋は 1 回だけ");
+            assert_eq!(thread.tokens_used, 0, "新しい会話の分から数える");
+
+            let forked = open_fork(panel, cx);
+            panel.on_event(forked, started(true), cx);
+            match command_rx.try_recv() {
+                Ok(SessionCommand::Prompt(prompt)) => assert_eq!(prompt, "B で試して"),
+                other => panic!("そのままの prompt を期待: {other:?}"),
+            }
+            assert_eq!(panel.threads[forked].tokens_used, 42_000);
+
+            let forked = open_fork(panel, cx);
+            panel.cancel_turn(forked, cx);
+            assert!(!panel.threads[forked].running);
+            panel.on_event(forked, started(true), cx);
+            assert!(command_rx.try_recv().is_err(), "止めた発話は送らない");
+
+            let forked = open_fork(panel, cx);
+            panel.remove_thread(forked, cx);
+            let closed = &panel.closed_threads.last().expect("閉じたタブ").thread;
+            assert!(
+                closed.fork.as_ref().is_some_and(|fork| fork.held.is_none()),
+                "閉じたら持っていた発話を捨て、複製は待ち続ける"
+            );
+
+            let forked = open_fork(panel, cx);
+            let (dead_tx, dead_rx) = mpsc::unbounded::<SessionCommand>();
+            drop(dead_rx);
+            panel.threads[forked].command_tx = Some(dead_tx);
+            panel.on_event(forked, started(false), cx);
+            let thread = &panel.threads[forked];
+            assert!(!thread.running);
+            assert!(
+                thread
+                    .handoff_preamble
+                    .as_deref()
+                    .is_some_and(|preamble| preamble.contains("rope のバグを直して")),
+                "送れなかったら抜粋を次の送信に残す"
+            );
+
+            panel.switch_thread(source, cx);
+            panel.dest_cwd = None;
+            set_composer(panel, "/fork", cx);
+            panel.submit(cx);
+            let forked = panel.active;
+            panel.dest_cwd = Some(root.clone());
+            panel.threads[forked].command_tx = Some(command_tx.clone());
+            panel.threads[forked].auth_required = true;
+            set_composer(panel, "ログイン前", cx);
+            panel.submit(cx);
+            match command_rx.try_recv() {
+                Ok(SessionCommand::Prompt(prompt)) => assert_eq!(prompt, "ログイン前"),
+                other => panic!("ログイン待ちの間は持たずに送る: {other:?}"),
+            }
+            assert!(panel.threads[forked]
+                .fork
+                .as_ref()
+                .is_some_and(|fork| fork.held.is_none()));
+        });
+        std::fs::remove_dir_all(&root).expect("片付けられる");
+    }
+
+    #[gpui::test]
+    fn the_fork_command_is_offered_once_outside_chat(cx: &mut gpui::TestAppContext) {
+        let (panel, cx, root) = panel_with_temp_settings(cx, "fork_slash");
+        panel.update_in(cx, |panel, _window, cx| {
+            let index = panel.active;
+            let command = |name: &str| acp_client::SlashCommand {
+                name: name.into(),
+                description: "agent".into(),
+                hint: None,
+            };
+            panel.on_event(
+                index,
+                AgentEvent::Commands(vec![command("compact"), command("fork")]),
+                cx,
+            );
+            let forks: Vec<_> = panel
+                .slash_commands()
+                .into_iter()
+                .filter(|command| command.name == "fork")
+                .collect();
+            assert_eq!(forks.len(), 1);
+            assert_eq!(
+                forks[0].description,
+                i18n::t!("agent.fork_command_description")
+            );
+            assert!(panel
+                .slash_commands()
+                .iter()
+                .any(|command| command.name == "compact"));
+            panel.chat_mode = true;
+            assert!(!panel
+                .slash_commands()
+                .iter()
+                .any(|command| command.name == "fork"));
+        });
         std::fs::remove_dir_all(&root).expect("片付けられる");
     }
 

@@ -1202,6 +1202,36 @@ struct ComposedPrompt {
     handoff: bool,
 }
 
+/// `/fork` で開く途中のセッション（[`Thread::fork`]）。
+struct PendingFork {
+    /// fork 元のセッション id。
+    source: String,
+    /// fork できなかった時に、最初の送信の頭に付ける会話の抜粋。
+    fallback: Option<String>,
+    /// セッションが開く前に送られた発話。`SessionStarted` で送り、fork が開かなかった時は
+    /// `fallback` を頭に付ける。
+    held: Option<HeldPrompt>,
+}
+
+/// fork の結果を待つ間に預かった送信（[`PendingFork::held`]）。
+struct HeldPrompt {
+    command: acp_client::SessionCommand,
+    /// 通常の送信か（slash コマンドには抜粋を付けない）。
+    takes_preamble: bool,
+    /// 添えた `!` の結果（送れたら渡し済みにする）。
+    shell_delivered: Option<Vec<u64>>,
+}
+
+impl HeldPrompt {
+    fn prepend(&mut self, preamble: &str) {
+        if let acp_client::SessionCommand::Prompt(text)
+        | acp_client::SessionCommand::PromptWithImages { text, .. } = &mut self.command
+        {
+            text.insert_str(0, &format!("{preamble}\n\n"));
+        }
+    }
+}
+
 /// 応答を待っている差し込み（[`Thread::steering`]）。受け取られたら transcript に出して、添付などを
 /// 渡し済みにする（[`ComposedPrompt`] の後始末の分だけ持つ）。
 struct PendingSteer {
@@ -1392,6 +1422,8 @@ struct Thread {
     /// 「新しいセッションで続ける」の前置き（O15）。次の通常の送信（slash コマンドを除く）の頭に
     /// 1 回だけ付けて、送れたら捨てる。保存しない（再起動したら付かない＝人が言い直せば足りる）。
     handoff_preamble: Option<String>,
+    /// `/fork` で開く途中なら、その元と預かった送信。開いたら `None`。
+    fork: Option<PendingFork>,
     /// 席の決まり（Fleet の Captain など・FLEET-V2 §5.8）。`Some` の間は道具と権限を necoder が決める。
     seat: Option<SeatPolicy>,
     /// いま握っているセッションを席の決まりで起こしたか。席の有無と食い違ったら次の送信で立て直す
@@ -1403,6 +1435,13 @@ struct Thread {
 }
 
 impl Thread {
+    fn drop_held_prompt(&mut self) -> bool {
+        self.fork
+            .as_mut()
+            .and_then(|fork| fork.held.take())
+            .is_some()
+    }
+
     /// 応答を待っていた差し込みを送信待ちの先頭へ戻す。セッションが終わった・立て直した＝もう応答は
     /// 来ない（文は届いたか分からないが、失うよりは送り直す側に倒す）。
     fn requeue_pending_steer(&mut self) {
@@ -1503,6 +1542,7 @@ impl Thread {
             stock_key: None,
             replay_pending: false,
             handoff_preamble: None,
+            fork: None,
             seat: None,
             session_seated: false,
             seat_tools: HashMap::new(),
@@ -2260,6 +2300,24 @@ fn is_slash_command(prompt: &str) -> bool {
     };
     let name = rest.split_whitespace().next().unwrap_or("");
     !name.is_empty() && !name.contains('/')
+}
+
+const FORK_COMMAND: &str = "fork";
+
+/// 1 行の `/fork [名前]` なら `Some(名前)`（名前は省略できる）。
+fn fork_command(prompt: &str) -> Option<Option<&str>> {
+    if prompt.contains('\n') {
+        return None;
+    }
+    let rest = prompt.strip_prefix('/')?.strip_prefix(FORK_COMMAND)?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let name = rest.trim();
+    Some((!name.is_empty()).then_some(name))
 }
 
 /// composer の `/` 補完の局面（O2）。composer の本文が変わるたびに [`slash_input`] で読み直す。
@@ -3411,16 +3469,7 @@ PYEOF"#;
             return;
         };
         for index in thread.persisted_entries..thread.entries.len() {
-            let (role, content) = match &thread.entries[index] {
-                Entry::User(text) => ("user", text.to_string()),
-                Entry::AutoPrompt(auto) => (auto_prompt::AUTO_PROMPT_ROLE, auto.wire()),
-                Entry::Thinking(text) => ("thinking", text.to_string()),
-                Entry::Step { tool, .. } => ("step", tool.to_string()),
-                Entry::Agent(text) => ("agent", text.to_string()),
-                Entry::Checkpoint { id, label } => ("checkpoint", format!("{id}\t{label}")),
-                Entry::Notice(text) => ("notice", text.to_string()),
-                Entry::Shell(run) => ("shell", run.stored_content()),
-            };
+            let (role, content) = turn_from_entry(&thread.entries[index]);
             match storage.insert_turn(&thread.id, role, &content) {
                 Ok(turn_id) => {
                     thread.persisted_entries = index + 1;
@@ -5006,6 +5055,22 @@ PYEOF"#;
     /// **送信できなかったときはローカルで畳む**のが肝。セッションが既に死んでいると通知は
     /// どこにも届かず、待っても終端イベントは来ない＝「稼働中」に取り残される（M14 の実バグ）。
     pub fn cancel_turn(&mut self, thread_index: usize, cx: &mut Context<Self>) {
+        // 預かった送信はエージェントに届いていないので、ここでターンを終える。
+        if self
+            .threads
+            .get_mut(thread_index)
+            .filter(|thread| thread.running)
+            .is_some_and(Thread::drop_held_prompt)
+        {
+            self.on_event(
+                thread_index,
+                AgentEvent::TurnEnded {
+                    reason: TurnEnd::Interrupted,
+                },
+                cx,
+            );
+            return;
+        }
         let sent = self
             .threads
             .get(thread_index)
@@ -5433,6 +5498,7 @@ PYEOF"#;
                 return; // 既に畳まれている（終端イベントが先に来た等）
             }
             thread.running = false;
+            thread.drop_held_prompt();
             thread.pending_permission = None;
             thread.command_tx = None; // 死んだ送信路は捨てる（次の prompt で再起動）
             thread.done = Some(TurnEnd::Interrupted);
@@ -5578,6 +5644,7 @@ PYEOF"#;
         let mut closed = self.threads.remove(index);
         closed.command_tx = None; // セッションは畳む（復元時に次の送信で張り直す）
         closed.running = false;
+        closed.drop_held_prompt();
         closed.turn_started_at = None;
         closed.pending_permission = None;
         closed.pending_elicitation = None;
@@ -7318,6 +7385,10 @@ PYEOF"#;
         if prompt.is_empty() {
             return;
         }
+        if let Some(name) = fork_command(&prompt) {
+            self.fork_active_thread(name, cx);
+            return;
+        }
         if let Some(thread) = self.threads.get(self.active) {
             cx.emit(PanelEvent::HumanSend {
                 thread: thread.name.clone(),
@@ -7663,9 +7734,17 @@ PYEOF"#;
                     .map(|stock| stock.commands.as_slice())
                     .unwrap_or(&[])
             };
+        let fork = (!self.chat_mode && thread.seat.is_none()).then(|| acp_client::SlashCommand {
+            name: FORK_COMMAND.to_string(),
+            description: i18n::t!("agent.fork_command_description"),
+            hint: Some(i18n::t!("agent.fork_command_hint")),
+        });
+        // `/fork` は necoder が自分で処理するので、エージェントの同名のコマンドは隠す。
         agent_commands
             .iter()
+            .filter(|command| command.name != FORK_COMMAND)
             .cloned()
+            .chain(fork)
             .chain(self.recipe_commands())
             .collect()
     }
@@ -7963,13 +8042,19 @@ PYEOF"#;
         cx: &mut Context<Self>,
     ) {
         let auto = auto_source.map(|source| auto_prompt::AutoPrompt::now(source, prompt.clone()));
+        let slash_command = auto.is_none() && is_slash_command(&prompt);
         let ComposedPrompt {
             text: full_prompt,
             images,
             image_paths,
-            shell_delivered,
+            mut shell_delivered,
             handoff,
         } = self.compose_prompt(thread_index, &prompt, auto.as_ref());
+        // ログイン待ちの間、エージェントは送信に `AuthRequired` で答える。預かるとそれが見えなくなる。
+        let awaiting_login = self
+            .threads
+            .get(thread_index)
+            .is_some_and(|thread| thread.auth_required);
         if let Some(thread) = self.threads.get_mut(thread_index) {
             let human = auto.is_none();
             thread.entries.push(match auto {
@@ -8059,22 +8144,30 @@ PYEOF"#;
             }
         }
         // prompt を送信。送信路が死んでいたらセッションを畳んで報告。
-        let alive = self
-            .threads
-            .get(thread_index)
-            .and_then(|thread| thread.command_tx.as_ref())
-            .map(|command_tx| {
-                let command = if images.is_empty() {
-                    SessionCommand::Prompt(full_prompt)
-                } else {
-                    SessionCommand::PromptWithImages {
-                        text: full_prompt,
-                        images,
-                    }
-                };
-                command_tx.unbounded_send(command).is_ok()
-            })
-            .unwrap_or(false);
+        let command = if images.is_empty() {
+            SessionCommand::Prompt(full_prompt)
+        } else {
+            SessionCommand::PromptWithImages {
+                text: full_prompt,
+                images,
+            }
+        };
+        // fork が開くまで送信を預かる（抜粋を付けるかは結果で決まる）。
+        let alive = match self.threads.get_mut(thread_index) {
+            Some(thread) => match (thread.fork.as_mut(), thread.command_tx.as_ref()) {
+                (Some(fork), Some(_)) if !awaiting_login => {
+                    fork.held = Some(HeldPrompt {
+                        command,
+                        takes_preamble: !slash_command,
+                        shell_delivered: shell_delivered.take(),
+                    });
+                    true
+                }
+                (_, Some(command_tx)) => command_tx.unbounded_send(command).is_ok(),
+                (_, None) => false,
+            },
+            None => false,
+        };
         if !alive {
             if let Some(thread) = self.threads.get_mut(thread_index) {
                 thread.command_tx = None;
@@ -8289,6 +8382,7 @@ PYEOF"#;
                     .collect(),
                 // 前回のセッション id。エージェントが loadSession を広告していれば会話を引き継ぐ。
                 resume: thread.acp_session_id.clone(),
+                fork: thread.fork.as_ref().map(|fork| fork.source.clone()),
                 mcp_servers,
                 preset: acp_client::preset::SessionPreset::default(),
                 // エージェント側の過去の会話を開いた直後だけ、再生された履歴を受け取る（O15）。
@@ -8552,6 +8646,7 @@ PYEOF"#;
         let resumed_session = matches!(event, AgentEvent::SessionStarted { resumed: true, .. });
         let session_started = matches!(event, AgentEvent::SessionStarted { .. });
         let mut history_replayed = false;
+        let mut held_prompt_lost = false;
         let mut seat_violation: Option<(SharedString, String)> = None;
         match event {
             AgentEvent::SessionStarted {
@@ -8575,7 +8670,51 @@ PYEOF"#;
                 // 引き継げたか/引き継げなかったかの一言。前回 id が無い新規スレッドは黙って始める。
                 // 先張りだけで畳まれた白紙のスレッドも id を持つが、失う会話が無いので何も言わない。
                 let had_previous = thread.acp_session_id.is_some() && !thread.entries.is_empty();
-                thread.session_note = if resumed {
+                let forked = thread.fork.is_some();
+                if let Some(PendingFork { fallback, held, .. }) = thread.fork.take() {
+                    let mut fallback = if resumed { None } else { fallback };
+                    if !resumed {
+                        thread.tokens_used = 0;
+                        thread.tokens_shown = 0.0;
+                    }
+                    if let Some(mut held) = held {
+                        let carried = if held.takes_preamble {
+                            fallback.take()
+                        } else {
+                            None
+                        };
+                        if let Some(preamble) = &carried {
+                            held.prepend(preamble);
+                        }
+                        let HeldPrompt {
+                            command,
+                            shell_delivered,
+                            ..
+                        } = held;
+                        let sent = thread
+                            .command_tx
+                            .as_ref()
+                            .is_some_and(|command_tx| command_tx.unbounded_send(command).is_ok());
+                        if sent {
+                            if let Some(delivered) = &shell_delivered {
+                                shell::mark_shell_runs_delivered(&mut thread.entries, delivered);
+                            }
+                        } else {
+                            held_prompt_lost = true;
+                            fallback = carried.or(fallback);
+                        }
+                    }
+                    if !resumed {
+                        thread.handoff_preamble = fallback;
+                    }
+                }
+                thread.session_note = if forked {
+                    Some(SharedString::from(if resumed {
+                        i18n::t!("agent.fork_note")
+                    } else {
+                        i18n::t!("agent.fork_failed")
+                    }))
+                } else if resumed {
                     Some(SharedString::from(i18n::t!("agent.session_resumed")))
                 } else if had_previous {
                     Some(SharedString::from(i18n::t!("agent.session_fresh")))
@@ -8590,7 +8729,8 @@ PYEOF"#;
                 thread.session_lost = false;
                 // コストの基準（O11）: 新しい会話は 0 から数える。引き継いだ会話は前回の累計が基準で、
                 // 再起動後の最初の再開なら台帳に残る最後の累計を使う。
-                if !resumed {
+                // fork した会話の累計コストは 0 から数え直す（claude-agent-acp で実測）。
+                if !resumed || forked {
                     thread.usage.start_fresh();
                 } else if thread.usage.needs_stored_total() {
                     let stored = match self
@@ -9179,6 +9319,7 @@ PYEOF"#;
                 thread.auth_choices = choices;
                 // 走っていた＝送った発話が断られた。先張りの断りは知らせも再送もしない。
                 let refused_prompt = std::mem::take(&mut thread.running);
+                thread.drop_held_prompt();
                 thread.auth_resend |= refused_prompt;
                 thread.pending_permission = None;
                 thread.pending_elicitation = None;
@@ -9214,6 +9355,7 @@ PYEOF"#;
                         "message" => &error
                     ))));
                 thread.running = false;
+                thread.drop_held_prompt();
                 // 認証切れ（OAuth 失効等）は一般の失敗と分け、composer 上部に「再ログインが必要」
                 // カードを立てる。**セッションは捨てない**: claude-agent-acp はこのセッションを
                 // sign-out respawn 対象として記憶し、ユーザーが再ログインした後の次の prompt で
@@ -9374,6 +9516,12 @@ PYEOF"#;
         // ターン開始（ACP 実送信）をレール/フッター/⌘O のロールアップへ即時反映（生成中を灯す）。
         if turn_started {
             self.sync_running_registry(cx);
+        }
+        if held_prompt_lost {
+            if let Some(thread) = self.threads.get_mut(thread_index) {
+                thread.command_tx = None;
+            }
+            self.fail_turn(thread_index, &i18n::t!("agent.err_session_lost"), cx);
         }
         // ターン完了で、そのスレッドに送信待ちがあれば次を自動フラッシュ（キュー→新ターン）。
         // 送信はスレッド宛て（表示中のタブを変えない）なので、裏のタブでも完了した時点で流す。
@@ -9775,6 +9923,7 @@ PYEOF"#;
                     "message" => message
                 ))));
             thread.running = false;
+            thread.drop_held_prompt();
             Some((
                 thread.name.clone(),
                 SharedString::from(thread.id.clone()),
@@ -15333,6 +15482,35 @@ fn apply_thread_defaults(thread: &mut Thread, cx: &App) {
     apply_agent_sticky(thread, cx);
 }
 
+fn turn_from_entry(entry: &Entry) -> (&'static str, String) {
+    match entry {
+        Entry::User(text) => ("user", text.to_string()),
+        Entry::AutoPrompt(auto) => (auto_prompt::AUTO_PROMPT_ROLE, auto.wire()),
+        Entry::Thinking(text) => ("thinking", text.to_string()),
+        Entry::Step { tool, .. } => ("step", tool.to_string()),
+        Entry::Agent(text) => ("agent", text.to_string()),
+        Entry::Checkpoint { id, label } => ("checkpoint", format!("{id}\t{label}")),
+        Entry::Notice(text) => ("notice", text.to_string()),
+        Entry::Shell(run) => ("shell", run.stored_content()),
+    }
+}
+
+fn copy_entry(entry: &Entry) -> Entry {
+    match entry {
+        Entry::Shell(run) => {
+            if let Some(copy) = run.copied() {
+                return Entry::Shell(Box::new(copy));
+            }
+        }
+        _ => match serde_json::to_value(entry).and_then(serde_json::from_value) {
+            Ok(copy) => return copy,
+            Err(error) => eprintln!("transcript の行を複製できない（保存の形で写す）: {error:#}"),
+        },
+    }
+    let (role, content) = turn_from_entry(entry);
+    entry_from_turn((role.to_string(), content))
+}
+
 /// storage の1 turn 行 (role, content) を [`Entry`] へ（起動時の復元と履歴からの復元・#5）。
 fn entry_from_turn((role, content): (String, String)) -> Entry {
     match role.as_str() {
@@ -15529,6 +15707,7 @@ fn seed_threads() -> Vec<Thread> {
         stock_key: None,
         replay_pending: false,
         handoff_preamble: None,
+        fork: None,
         seat: None,
         session_seated: false,
         seat_tools: HashMap::new(),
@@ -20988,6 +21167,17 @@ PYEOF"#;
             "$lint-fix ",
             "Codex の skill は $ で呼ぶ"
         );
+    }
+
+    #[test]
+    fn fork_command_takes_an_optional_tab_name() {
+        assert_eq!(fork_command("/fork"), Some(None));
+        assert_eq!(fork_command("/fork   "), Some(None));
+        assert_eq!(fork_command("/fork 別案"), Some(Some("別案")));
+        assert_eq!(fork_command("/forkme"), None);
+        assert_eq!(fork_command("/fork 別案\nB で試して"), None);
+        assert_eq!(fork_command("/compact"), None);
+        assert_eq!(fork_command("fork"), None);
     }
 
     #[test]

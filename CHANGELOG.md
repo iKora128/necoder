@@ -7,6 +7,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### Added
 
+- **`/fork`**: type `/fork` (optionally followed by a tab name) in the input to copy the conversation into a new tab and continue there, like `/fork` in Claude Code. The original conversation stays in its own tab.
 - **Copy the session ID**: right-click a thread tab and choose "Copy session ID". Paste it into `claude --resume` and similar commands to pick up the same conversation in a terminal.
 
 ### Changed
@@ -21,6 +22,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### 追加
 
+- **`/fork`**: 入力欄で `/fork`（後ろにタブの名前を付けてもよい）を送ると、会話を複製した新しいタブで続けられます。Claude Code の `/fork` と同じく、元の会話は元のタブに残ります。
 - **セッション ID をコピー**: スレッドのタブを右クリックして「セッション ID をコピー」を選ぶと、エージェントのセッション ID をコピーできます。`claude --resume` などに貼れば、同じ会話をターミナルで続けられます。
 
 ### 変更
