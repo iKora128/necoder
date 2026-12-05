@@ -340,6 +340,7 @@ cmd:
   theme_selector: "表示: テーマ切り替え"
   project_color: "表示: プロジェクトの色を変更"
   toggle_terminal: "表示: ターミナル"
+  toggle_terminal_position: "ターミナル: 下と右を切り替え"
   new_terminal_tab: "ターミナル: エディタ領域に新しく開く"
   move_terminal_to_editor: "ターミナル: エディタ領域へ移動"
   toggle_floating_terminal: "ターミナル: フローティング表示（どこからでも）"
@@ -1116,6 +1117,7 @@ settings:
   pref_terminal_scrollback: ターミナルの履歴行数
   terminal_scrollback_lines: "%{n} 行"
   pref_terminal_cursor: ターミナルのカーソル
+  pref_terminal_position: ターミナルの位置
   pref_terminal_color_scheme: ターミナルの配色
   pref_ghostty_import: Ghostty から取り込む
   pref_ghostty_import_sub: フォント・文字サイズ・カーソル・配色を取り込みます
@@ -1144,6 +1146,8 @@ settings:
   terminal_cursor_block: ブロック
   terminal_cursor_bar: 縦線
   terminal_cursor_underline: 下線
+  terminal_position_bottom: 下
+  terminal_position_right: 右
   pref_tabs_view: スレッドタブの表示
   tabs_view_bar: 横タブ
   tabs_view_list: 縦リスト

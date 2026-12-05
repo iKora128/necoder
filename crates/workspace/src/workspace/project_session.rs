@@ -923,6 +923,8 @@ impl Workspace {
                 pending_agent_full_screen_toggle: false,
                 bottom_height: BOTTOM_DOCK_HEIGHT,
                 resizing_bottom: false,
+                side_terminal_width: SIDE_TERMINAL_WIDTH,
+                resizing_side_terminal: false,
                 side_pane_ratio: 0.44,
                 resizing_side: None,
                 resize_start_y: 0.0,
@@ -1220,6 +1222,12 @@ impl Workspace {
                 workspace.apply_theme(theme, cx);
             }
             workspace.apply_editor_settings(cx);
+            // ターミナルの置き場所（下 / 右）が変わると AI 全画面の会話の幅も変わる。
+            if workspace.chrome.agent_full_screen {
+                workspace
+                    .agent_panel
+                    .update(cx, |panel, cx| panel.parent_width_changed(cx));
+            }
             cx.notify();
         })
         .detach();

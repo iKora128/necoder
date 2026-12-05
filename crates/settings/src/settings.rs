@@ -3717,6 +3717,16 @@ impl SettingsView {
                 false,
                 cx,
             ))
+            .child(self.segmented_row(
+                "terminal_position",
+                i18n::t!("settings.pref_terminal_position"),
+                &[
+                    ("bottom", i18n::t!("settings.terminal_position_bottom")),
+                    ("right", i18n::t!("settings.terminal_position_right")),
+                ],
+                &settings.terminal_position,
+                cx,
+            ))
             .child(self.terminal_color_scheme_row(settings, cx))
             .child(self.terminal_shell_row(settings, cx))
             .child(self.ghostty_import_row(cx))

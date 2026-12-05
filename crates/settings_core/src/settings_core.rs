@@ -665,6 +665,9 @@ pub struct Settings {
     /// ターミナルのカーソルの形（`"block"` 既定 / `"bar"` / `"underline"`・O25）。vim やシェルの設定が
     /// 形を指定すればそちらが勝つ（ここはその既定）。知らない値は `"block"`。
     pub terminal_cursor: String,
+    /// ターミナルを置く場所（`"bottom"` 既定 / `"right"`・2026-12-05 本人要望）。右は中央の列
+    /// （エディタ / AI 全画面の会話）の右に縦長で並べる。編隊の下段は対象外。知らない値は下。
+    pub terminal_position: String,
     /// ターミナルの配色ファイル（空 = 既定・アプリのテーマに合わせる・O25）。Ghostty のテーマ・
     /// Windows Terminal の scheme（JSON）・iTerm2 の `.itermcolors` から ANSI 16 色と文字 / 背景の色を読む。
     /// `~/` はホーム。設定を保存し直すと読み直す。
@@ -765,6 +768,7 @@ impl Default for Settings {
             terminal_font_family: String::new(),
             terminal_scrollback: 10_000,
             terminal_cursor: "block".to_string(),
+            terminal_position: "bottom".to_string(),
             terminal_color_scheme: String::new(),
             statusbar_hidden: Vec::new(),
             terminal_shell: String::new(),
@@ -928,6 +932,7 @@ pub const DEFAULT_SETTINGS_JSON: &str = r#"{
   "terminal_font_family": "",
   "terminal_scrollback": 10000,
   "terminal_cursor": "block",
+  "terminal_position": "bottom",
   "terminal_color_scheme": "",
   "statusbar_hidden": [],
   "terminal_shell": "",
@@ -2183,6 +2188,20 @@ mod tests {
         assert_eq!(settings.terminal_font_family, "Menlo");
         assert_eq!(settings.terminal_scrollback, 50_000);
         assert_eq!(settings.terminal_cursor, "bar");
+    }
+
+    #[test]
+    fn terminal_position_defaults_to_bottom_and_can_move_right() {
+        assert_eq!(
+            SettingsStore::default().settings().terminal_position,
+            "bottom"
+        );
+        let store = SettingsStore::from_json_layers(&[
+            DEFAULT_SETTINGS_JSON,
+            r#"{ "terminal_position": "right" }"#,
+        ])
+        .expect("マージできる");
+        assert_eq!(store.settings().terminal_position, "right");
     }
 
     #[test]

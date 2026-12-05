@@ -4582,3 +4582,8 @@
 - 直し: `pinned_user_entry_index` を足し、ビューポート先頭にかかる回答を求めたユーザー発話を出す。先頭のユーザー発話が上端で欠けていればその発話を、上端ちょうどなら 1 つ前を出し、帯を消すのは会話の先頭に戻ったときだけにした（発話が先頭を通るたびに帯が消えると、帯の高さぶん transcript が上下に揺れる）。帯のクリックは最新なら末尾へ、古い指示ならその指示へスクロールする。設定 `agent_pinned_prompt`（既定 on）で帯ごと消せ、設定 › 動作とエディタにトグルを置いた。
 - 検証: `cargo test -p agent_panel`（208・新規 `pinned_prompt_follows_the_answer_at_the_viewport_top`）/ `cargo test -p settings_core`（37・新規 `pinned_prompt_defaults_on_and_can_be_turned_off`）。GUI の目視は Metal Toolchain が無く未実施。
 - 次: 実機で、長い回答を上へ遡ったときに帯がその位置の古い指示へ切り替わることと、設定 off で消えることを確認。
+
+## 2026-12-05 — ターミナルを右にも置ける（`terminal_position`）
+- やったこと: 設定 `terminal_position`（`bottom` 既定 / `right`）・設定画面のセグメント行・パレット「ターミナル: 下と右を切り替え」。`render_center` と `render_agent_full_center` の両方が `with_terminal_dock` を通る（右 = 中身の右に並べ、左縁ドラッグで `side_terminal_width`）。AI 全画面で右に出し入れ・幅変更したら `parent_width_changed` で composer を折り返し直す
+- 学び/罠: 窓が狭いと右のターミナル + Agent ドックで中身が 1 文字幅まで潰れた（隔離 offscreen の実画面で発見・テストでは出ない）。中身に `min_w(MIN_CENTER_WIDTH)`、ターミナルは shrink 可・`min_w(SIDE_TERMINAL_MIN)` にした。Metal ツールチェインの無い Mac でも `--features necoder/runtime-shaders`（check / test）・`screenshot,runtime-shaders`（撮影）なら GUI のクレートを作れる。ターミナルを開くテストは先に `ensure_active_test` を置かないと PTY の読み手のスレッドで「非決定的」panic
+- 次: 本人の目視（AI 全画面 + 右）
