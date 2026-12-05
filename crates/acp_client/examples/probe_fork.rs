@@ -1,11 +1,11 @@
-//! Checks `session/fork` against a real agent, headless, through `acp_client::run_session_on`:
-//! 1. Teach a codeword and keep the session id.
-//! 2. Fork it and close without sending anything.
-//! 3. Reopen the unused fork with `session/load` and ask for the codeword.
-//! 4. Fork the source again and ask for the codeword.
+//! `session/fork` を本物のエージェントで確かめる（画面なし・`acp_client::run_session_on` 経由）:
+//! 1. 合言葉を覚えさせ、セッション id を控える。
+//! 2. fork して、何も送らずに閉じる。
+//! 3. 使わなかった複製を `session/load` で開き直し、合言葉を訊く。
+//! 4. 元をもう一度 fork して、合言葉を訊く。
 //!
-//! Also prints the cumulative cost each session reports.
-//! Usage: `cargo run -p acp_client --example probe_fork -- "Claude Code" haiku` (billed; not run in CI).
+//! 各セッションが返す累計コストも表示する。
+//! 使い方: `cargo run -p acp_client --example probe_fork -- "Claude Code" haiku`（課金される・CI では流さない）。
 use acp_client::{AgentEvent, SessionCommand, SessionPreferences};
 use futures::StreamExt as _;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ struct Outcome {
     session_id: String,
     resumed: bool,
     answer: String,
-    /// Cumulative cost reports (USD).
+    /// 届いた累計コスト（USD）。
     costs: Vec<f64>,
 }
 

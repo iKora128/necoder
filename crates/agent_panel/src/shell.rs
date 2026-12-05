@@ -260,14 +260,15 @@ impl ShellRun {
         .to_string()
     }
 
-    /// DB の turn から復元する。**走っている途中で保存した物は「中断」**として読む（necoder を
-    /// 終了した・落ちた時の行）。読めなければ `None`。
+    /// `/fork` の複製。保存する形を通して写し、まだ走っている物は複製の側では「中断」になる。
     pub(crate) fn copied(&self) -> Option<ShellRun> {
         let mut copy = ShellRun::from_stored(&self.stored_content())?;
         copy.pending = self.pending && !self.is_running();
         Some(copy)
     }
 
+    /// DB の turn から復元する。**走っている途中で保存した物は「中断」**として読む（necoder を
+    /// 終了した・落ちた時の行）。読めなければ `None`。
     pub(crate) fn from_stored(content: &str) -> Option<ShellRun> {
         let value: serde_json::Value = serde_json::from_str(content).ok()?;
         let text = |key: &str| SharedString::from(value[key].as_str().unwrap_or("").to_string());

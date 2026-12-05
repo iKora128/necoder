@@ -381,14 +381,17 @@ impl AgentPanel {
             return;
         }
         let new_index = self.threads.len();
+        // 名前を付けた時と、元が手動の名前の時だけ「手動の名前」として守る
+        // （仮の名前のままなら、エージェントの会話名が当たる）。
+        let name_is_custom = name.is_some() || source.name_is_custom;
         let name = match name {
             Some(name) => name.to_string(),
             None => i18n::t!("agent.fork_name", "name" => source.name.as_ref()),
         };
         let mut thread = Thread::empty(name, new_index);
-        thread.name_is_custom = true;
-        // Right after "continue in a new session" the current session is empty: carry its
-        // preamble instead of forking it.
+        thread.name_is_custom = name_is_custom;
+        // 「新しいセッションで続ける」の直後は今のセッションが空なので、fork せずにその前置きを
+        // 引き継ぐ。
         let fork_source = if source.handoff_preamble.is_some() {
             None
         } else {
@@ -450,15 +453,17 @@ impl AgentPanel {
                 Err(error) => eprintln!("fork した会話の本文を書けない: {error:#}"),
             }
         }
-        // Clear before switching, or the source tab keeps "/fork" as its draft.
+        // 切り替える前に消す（でないと元のタブの下書きに「/fork」が残る）。
         self.composer.update(cx, |composer, cx| composer.clear(cx));
         if let Some(source) = self.threads.get_mut(index) {
             source.draft.clear();
         }
         self.threads.push(thread);
         self.persist_thread(new_index);
-        self.persist_custom_name(new_index);
-        // Start before switching so prewarm does not open a plain session first.
+        if name_is_custom {
+            self.persist_custom_name(new_index);
+        }
+        // 切り替える前に起こす（先張りが先に普通のセッションを開かないように）。
         if let Some(cwd) = self.session_cwd(new_index) {
             if let Ok((command_tx, serial, usage_key)) = self.start_session(new_index, cwd, cx) {
                 if let Some(thread) = self.threads.get_mut(new_index) {

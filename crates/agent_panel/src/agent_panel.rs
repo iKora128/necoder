@@ -1202,17 +1202,23 @@ struct ComposedPrompt {
     handoff: bool,
 }
 
+/// `/fork` で開く途中のセッション（[`Thread::fork`]）。
 struct PendingFork {
+    /// fork 元のセッション id。
     source: String,
+    /// fork できなかった時に、最初の送信の頭に付ける会話の抜粋。
     fallback: Option<String>,
-    /// A prompt sent before the session opened. Sent on `SessionStarted`, with `fallback`
-    /// prepended if the fork did not open.
+    /// セッションが開く前に送られた発話。`SessionStarted` で送り、fork が開かなかった時は
+    /// `fallback` を頭に付ける。
     held: Option<HeldPrompt>,
 }
 
+/// fork の結果を待つ間に預かった送信（[`PendingFork::held`]）。
 struct HeldPrompt {
     command: acp_client::SessionCommand,
+    /// 通常の送信か（slash コマンドには抜粋を付けない）。
     takes_preamble: bool,
+    /// 添えた `!` の結果（送れたら渡し済みにする）。
     shell_delivered: Option<Vec<u64>>,
 }
 
@@ -1416,6 +1422,7 @@ struct Thread {
     /// 「新しいセッションで続ける」の前置き（O15）。次の通常の送信（slash コマンドを除く）の頭に
     /// 1 回だけ付けて、送れたら捨てる。保存しない（再起動したら付かない＝人が言い直せば足りる）。
     handoff_preamble: Option<String>,
+    /// `/fork` で開く途中なら、その元と預かった送信。開いたら `None`。
     fork: Option<PendingFork>,
     /// 席の決まり（Fleet の Captain など・FLEET-V2 §5.8）。`Some` の間は道具と権限を necoder が決める。
     seat: Option<SeatPolicy>,
@@ -2297,7 +2304,7 @@ fn is_slash_command(prompt: &str) -> bool {
 
 const FORK_COMMAND: &str = "fork";
 
-/// `Some(name)` for a single-line `/fork [name]`.
+/// 1 行の `/fork [名前]` なら `Some(名前)`（名前は省略できる）。
 fn fork_command(prompt: &str) -> Option<Option<&str>> {
     if prompt.contains('\n') {
         return None;
@@ -5048,7 +5055,7 @@ PYEOF"#;
     /// **送信できなかったときはローカルで畳む**のが肝。セッションが既に死んでいると通知は
     /// どこにも届かず、待っても終端イベントは来ない＝「稼働中」に取り残される（M14 の実バグ）。
     pub fn cancel_turn(&mut self, thread_index: usize, cx: &mut Context<Self>) {
-        // A held prompt never reached the agent, so end the turn here.
+        // 預かった送信はエージェントに届いていないので、ここでターンを終える。
         if self
             .threads
             .get_mut(thread_index)
@@ -7732,7 +7739,7 @@ PYEOF"#;
             description: i18n::t!("agent.fork_command_description"),
             hint: Some(i18n::t!("agent.fork_command_hint")),
         });
-        // necoder handles `/fork` itself, so hide the agent's command of the same name.
+        // `/fork` は necoder が自分で処理するので、エージェントの同名のコマンドは隠す。
         agent_commands
             .iter()
             .filter(|command| command.name != FORK_COMMAND)
@@ -8043,7 +8050,7 @@ PYEOF"#;
             mut shell_delivered,
             handoff,
         } = self.compose_prompt(thread_index, &prompt, auto.as_ref());
-        // While waiting for login the agent answers prompts with `AuthRequired`; holding would hide that.
+        // ログイン待ちの間、エージェントは送信に `AuthRequired` で答える。預かるとそれが見えなくなる。
         let awaiting_login = self
             .threads
             .get(thread_index)
@@ -8145,7 +8152,7 @@ PYEOF"#;
                 images,
             }
         };
-        // Until the fork opens, hold the prompt: whether it needs the fallback depends on the outcome.
+        // fork が開くまで送信を預かる（抜粋を付けるかは結果で決まる）。
         let alive = match self.threads.get_mut(thread_index) {
             Some(thread) => match (thread.fork.as_mut(), thread.command_tx.as_ref()) {
                 (Some(fork), Some(_)) if !awaiting_login => {
@@ -8722,7 +8729,7 @@ PYEOF"#;
                 thread.session_lost = false;
                 // コストの基準（O11）: 新しい会話は 0 から数える。引き継いだ会話は前回の累計が基準で、
                 // 再起動後の最初の再開なら台帳に残る最後の累計を使う。
-                // A fork's cumulative cost restarts from 0 (measured on claude-agent-acp).
+                // fork した会話の累計コストは 0 から数え直す（claude-agent-acp で実測）。
                 if !resumed || forked {
                     thread.usage.start_fresh();
                 } else if thread.usage.needs_stored_total() {

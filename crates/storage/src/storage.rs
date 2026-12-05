@@ -1696,7 +1696,7 @@ impl Storage {
         })
     }
 
-    /// Appends turns in order, in one transaction.
+    /// turn を順に足す（1 つのトランザクションで）。
     pub fn insert_turns(&self, thread_id: &str, turns: Vec<(String, String)>) -> Result<()> {
         let thread_id = thread_id.to_string();
         let now = unix_ms();

@@ -2591,7 +2591,7 @@ pub struct SessionPreferences {
     /// エージェントが `loadSession` を広告していれば `session/load` で会話を引き継ぐ。広告が無い・
     /// 引き継ぎに失敗した場合は黙って新規セッションにする（SSH 切断・再起動からの復帰・2026-09-08）。
     pub resume: Option<String>,
-    /// Source session id for `/fork`; takes priority over `resume`.
+    /// `/fork` の元のセッション id。`resume` より優先する。
     pub fork: Option<String>,
     /// このセッションでエージェントへ渡す MCP サーバ（解決済み・[`mcp::resolve`] の結果）。
     /// **ACP では渡さない限りエージェントから MCP は 1 つも見えない** — エージェント側の
@@ -2702,7 +2702,7 @@ pub async fn run_session_on(
                 pending: carried,
             } => {
                 restarts += 1;
-                // Reload the opened copy; forking again would make another copy.
+                // 開いた複製を読み直す（もう一度 fork すると複製がもう 1 つ増える）。
                 preferences.resume = Some(session_id);
                 preferences.fork = None;
                 pending = carried;
@@ -6475,7 +6475,7 @@ for line in sys.stdin:
         );
     }
 
-    /// Replace `FORK_CAPS` and `FORK_FAILS` before use.
+    /// 使う前に `FORK_CAPS` と `FORK_FAILS` を差し替える。
     const AGENT_THAT_FORKS: &str = r#"
 import json, sys
 
