@@ -48,6 +48,7 @@ pub(crate) use ui::{DraggedFile, Picker, PickerEvent, PickerItem};
 
 // ── 子モジュール（Rust の descendant 可視性で hub の private にアクセス可能）──
 mod chrome;
+use chrome::terminal_on_right;
 mod client_decorations;
 mod commands;
 mod control_ipc;
@@ -161,6 +162,8 @@ actions!(
         // ⌘K⌘C プロジェクト色ピッカー（Peacock 拡張）。
         ProjectColor,
         ToggleTerminal,
+        // ターミナルの置き場所を下 ↔ 右で切り替える（settings.json の `terminal_position`）。
+        ToggleTerminalPosition,
         // 端末をエディタ領域のタブで開く / 下ドックの前にいる端末をエディタ領域へ移す（O24）。
         NewTerminalTab,
         MoveTerminalToEditor,
@@ -391,6 +394,9 @@ const RESIZE_HANDLE_WIDTH: f32 = 6.0;
 const BOTTOM_DOCK_HEIGHT: f32 = 240.0;
 const BOTTOM_DOCK_MIN: f32 = 60.0;
 const BOTTOM_DOCK_MAX: f32 = 900.0;
+/// 右に置いたターミナル（`terminal_position: "right"`）の既定幅と可動域。80 桁＋余白が入る幅を既定に。
+const SIDE_TERMINAL_WIDTH: f32 = 560.0;
+const SIDE_TERMINAL_MIN: f32 = 240.0;
 const TITLEBAR_HEIGHT: f32 = 38.0;
 /// 窓を開くときの `WindowOptions::is_movable`。**Windows だけ true**。
 ///
@@ -1588,6 +1594,9 @@ struct ChromeState {
     /// 下段の高さ（px）。上縁ドラッグで変わる。ニュース/ターミナルで共有する（同じ 1 枚だから）。
     bottom_height: f32,
     resizing_bottom: bool,
+    /// 右に置いたターミナルの幅（px・`terminal_position: "right"`）。左縁ドラッグで変わる。
+    side_terminal_width: f32,
+    resizing_side_terminal: bool,
     /// Task カードのサイドペインが占める割合（会話との境をドラッグ・全カード共通）。
     side_pane_ratio: f32,
     /// サイドペインの境をドラッグ中か。`(開始時の割合, カード幅 px)`。
@@ -2571,6 +2580,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_theme_selector))
             .on_action(cx.listener(Self::open_project_color))
             .on_action(cx.listener(Self::toggle_terminal))
+            .on_action(cx.listener(Self::toggle_terminal_position))
             .on_action(cx.listener(Self::new_terminal_tab))
             .on_action(cx.listener(Self::move_terminal_to_editor))
             .on_action(cx.listener(Self::toggle_floating_terminal))
@@ -4583,6 +4593,62 @@ mod tests {
                 !workspace.chrome.agent_full_screen,
                 "transcript のリンクを押したら全画面は畳む"
             );
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ターミナルの置き場所（下 ↔ 右）をパレットから切り替える: settings.json に書き、閉じていれば開いて
+    /// 見せる。右でも下でも、エディタと AI 全画面の両方の画面を描ける。
+    #[gpui::test]
+    fn terminal_position_switches_between_bottom_and_right(cx: &mut gpui::TestAppContext) {
+        let root =
+            std::env::temp_dir().join(format!("necoder_terminal_position_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let settings_path = root.join("settings.json");
+        std::fs::write(&settings_path, r#"{"onboarded":true,"agent_prewarm":false}"#).unwrap();
+        cx.update(|cx| settings::init(Some(settings_path.clone()), None, cx));
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new(vec![root.clone()], Theme::dark(), None, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            for session in workspace.project_sessions.sessions.iter_mut() {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            // 本物のシェル（PTY の読み手のスレッド）を起こさない端末を先に置く（開いた時に使われる）。
+            let dock = workspace.project_sessions.sessions[0].terminal_dock.clone();
+            dock.update(cx, |dock, cx| dock.ensure_active_test(cx));
+            assert!(!terminal_on_right(cx), "既定は下");
+            assert!(!workspace.chrome.show_bottom);
+            workspace.toggle_terminal_position(&ToggleTerminalPosition, window, cx);
+            assert!(terminal_on_right(cx), "右へ");
+            assert!(workspace.chrome.show_bottom, "閉じていたら開いて見せる");
+        });
+        let written = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(
+            written.contains(r#""terminal_position": "right""#),
+            "settings.json に書く: {written}"
+        );
+        for full_screen in [false, true] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                if workspace.chrome.agent_full_screen != full_screen {
+                    workspace.toggle_agent_full_screen_state(window, cx);
+                }
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_terminal_position(&ToggleTerminalPosition, window, cx);
+            assert!(!terminal_on_right(cx), "下へ戻す");
+            assert!(workspace.chrome.show_bottom);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
         });
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -147,6 +147,10 @@ impl CommandRegistry {
                 action_name: "workspace::ToggleTerminal",
             },
             CommandEntry {
+                label_key: "cmd.toggle_terminal_position",
+                action_name: "workspace::ToggleTerminalPosition",
+            },
+            CommandEntry {
                 label_key: "cmd.new_terminal_tab",
                 action_name: "workspace::NewTerminalTab",
             },

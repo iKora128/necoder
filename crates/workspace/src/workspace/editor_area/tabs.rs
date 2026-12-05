@@ -238,6 +238,7 @@ impl Workspace {
         if (self.chrome.resizing_agent
             || self.chrome.resizing_explorer
             || self.chrome.resizing_bottom
+            || self.chrome.resizing_side_terminal
             || self.chrome.resizing_side.is_some())
             && event.pressed_button != Some(MouseButton::Left)
         {
@@ -246,6 +247,7 @@ impl Workspace {
             self.chrome.resizing_agent = false;
             self.chrome.resizing_explorer = false;
             self.chrome.resizing_bottom = false;
+            self.chrome.resizing_side_terminal = false;
             self.chrome.resizing_side = None;
             cx.notify();
             return;
@@ -265,6 +267,14 @@ impl Workspace {
                 (self.chrome.resize_start_width - dx).clamp(AGENT_DOCK_MIN, agent_max);
             self.agent_panel
                 .update(cx, |panel, cx| panel.parent_width_changed(cx));
+            cx.notify();
+        } else if self.chrome.resizing_side_terminal {
+            // 右のターミナルは左縁を左へ動かすと広がる（dx 負 → 幅増）。中身の列に MIN_CENTER_WIDTH は残す。
+            let viewport_width = f32::from(window.viewport_size().width);
+            let side_max = (viewport_width - RAIL_WIDTH - MIN_CENTER_WIDTH).max(SIDE_TERMINAL_MIN);
+            self.chrome.side_terminal_width =
+                (self.chrome.resize_start_width - dx).clamp(SIDE_TERMINAL_MIN, side_max);
+            self.terminal_dock_resized(cx);
             cx.notify();
         } else if self.chrome.resizing_explorer {
             // 右縁を右へ動かすと広がる（dx 正 → 幅増）。
@@ -293,6 +303,7 @@ impl Workspace {
         if self.chrome.resizing_agent
             || self.chrome.resizing_explorer
             || self.chrome.resizing_bottom
+            || self.chrome.resizing_side_terminal
             || self.chrome.resizing_side.is_some()
         {
             // 左ドックの幅は窓の状態として残す（次に開いた時も同じ幅）。
@@ -300,6 +311,7 @@ impl Workspace {
             self.chrome.resizing_agent = false;
             self.chrome.resizing_explorer = false;
             self.chrome.resizing_bottom = false;
+            self.chrome.resizing_side_terminal = false;
             self.chrome.resizing_side = None;
             if save_width {
                 self.save_state(cx);
@@ -378,7 +390,10 @@ impl Workspace {
         match dock {
             Dock::Left => self.chrome.show_left = !self.chrome.show_left,
             Dock::Right => self.chrome.show_right = !self.chrome.show_right,
-            Dock::Bottom => self.chrome.show_bottom = !self.chrome.show_bottom,
+            Dock::Bottom => {
+                self.chrome.show_bottom = !self.chrome.show_bottom;
+                self.terminal_dock_resized(cx);
+            }
         }
         cx.notify();
     }
@@ -456,10 +471,46 @@ impl Workspace {
             return;
         }
         self.chrome.show_bottom = !self.chrome.show_bottom;
+        self.terminal_dock_resized(cx);
         if self.chrome.show_bottom {
             self.focus_active_terminal(window, cx);
         }
         cx.notify();
+    }
+
+    /// ターミナルの置き場所を下 ↔ 右で切り替える（パレット・settings.json の `terminal_position` に書く）。
+    /// 閉じていれば開いて見せる（切り替えた結果が見えないと効いたか分からない）。
+    pub(crate) fn toggle_terminal_position(
+        &mut self,
+        _: &ToggleTerminalPosition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if terminal_on_right(cx) {
+            "bottom"
+        } else {
+            "right"
+        };
+        if let Err(error) =
+            settings::set_user_value(cx, "terminal_position", serde_json::json!(next))
+        {
+            self.push_toast(SharedString::from(format!("{error:#}")), self.accent(), cx);
+            return;
+        }
+        if !self.chrome.fleet_mode && !self.chrome.show_bottom {
+            self.chrome.show_bottom = true;
+            self.focus_active_terminal(window, cx);
+        }
+        self.terminal_dock_resized(cx);
+        cx.notify();
+    }
+
+    /// 右に置いたターミナルを出し入れした / 幅を変えた → AI 全画面の会話の幅が変わるので折り返し直させる。
+    pub(crate) fn terminal_dock_resized(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.agent_full_screen && terminal_on_right(cx) {
+            self.agent_panel
+                .update(cx, |panel, cx| panel.parent_width_changed(cx));
+        }
     }
 
     /// アクティブなエディタタブを閉じて隣へ移る（⌘W）。ピン留めしたタブは閉じずに知らせる（O26）。

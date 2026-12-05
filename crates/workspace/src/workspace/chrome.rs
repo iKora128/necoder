@@ -1,5 +1,11 @@
 use crate::workspace::*;
 
+/// ターミナルを中央の列の右に置くか（settings.json の `terminal_position` が `"right"`）。
+/// 知らない値は下（既定）として扱う。
+pub(crate) fn terminal_on_right(cx: &App) -> bool {
+    settings::get(cx).terminal_position.trim() == "right"
+}
+
 /// 起動から最初の更新確認までの待ち（起動直後のラッシュを避けるだけ）。
 const UPDATE_FIRST_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
 /// 更新確認の間隔（壁時計で測る）。開いたままでも新しい版に気付くための再確認。
@@ -2109,44 +2115,80 @@ impl Workspace {
                 cx.listener(|this, _, _window, _cx| this.agent_active = false),
             )
             .children(self.render_hot_exit_bar(cx))
-            .child(content)
-            // 下ドック（ターミナル）はエディタ列の下に積む（サイドドックには被らない）。
-            .when(self.chrome.show_bottom, |element| {
-                element.child(self.render_bottom_dock(cx))
-            })
+            .child(self.with_terminal_dock(content, cx))
+    }
+
+    /// 中央の列の中身にターミナルのドックを添える。下（既定）はエディタ列の下に積み、右
+    /// （`terminal_position: "right"`）は中身の右に縦長で並べる（どちらもサイドドックには被らない）。
+    /// エディタ（`render_center`）と AI 全画面（`render_agent_full_center`）で同じ置き方にする。
+    fn with_terminal_dock(
+        &self,
+        content: gpui::AnyElement,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if !self.chrome.show_bottom {
+            return content;
+        }
+        if terminal_on_right(cx) {
+            div()
+                .flex_1()
+                .flex()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        // 窓が狭い時に中身（エディタ / 会話）が潰れて 1 文字ずつ折り返さないよう、
+                        // 先にターミナルの方を縮める（ターミナルは SIDE_TERMINAL_MIN まで）。
+                        .min_w(px(MIN_CENTER_WIDTH))
+                        .min_h_0()
+                        .child(content),
+                )
+                .child(self.render_side_terminal_dock(cx))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .min_w_0()
+                .child(content)
+                .child(self.render_bottom_dock(cx))
+                .into_any_element()
+        }
     }
 
     /// AI 全画面時の中央列（2026-08-08 改訂）。**エディタの代わりに Agent パネルを中央へ据える**だけで、
-    /// 下ドック（ターミナル）は `render_center` と同じく列の下に積む（起動していれば残る・本人要望）。
+    /// ターミナルは `render_center` と同じく `with_terminal_dock` で列の下か右に添える（起動していれば残る・本人要望）。
     /// 左ドックと右ドックの取り回しは呼び出し側（`Workspace::render`）が各自の ON/OFF で決める。
     pub(crate) fn render_agent_full_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
+        let agent = div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            // Agent 面を触った → ⌘W 等の宛先を Agent に戻す（ドック版 `render_agent_dock` と同じ規律。
+            // 全画面中に左ドックを触って落ちた agent_active を、クリックで立て直せるように）。
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, _cx| this.agent_active = true),
+            )
+            .child(
+                self.agent_panel
+                    .clone()
+                    .cached(StyleRefinement::default().flex().flex_col().size_full()),
+            )
+            .into_any_element();
         div()
             .flex_1()
             .flex()
             .flex_col()
             .min_w_0()
             .bg(theme.bg1)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    // Agent 面を触った → ⌘W 等の宛先を Agent に戻す（ドック版 `render_agent_dock` と同じ規律。
-                    // 全画面中に左ドックを触って落ちた agent_active を、クリックで立て直せるように）。
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _window, _cx| this.agent_active = true),
-                    )
-                    .child(
-                        self.agent_panel
-                            .clone()
-                            .cached(StyleRefinement::default().flex().flex_col().size_full()),
-                    ),
-            )
-            .when(self.chrome.show_bottom, |element| {
-                element.child(self.render_bottom_dock(cx))
-            })
+            .child(self.with_terminal_dock(agent, cx))
     }
 
     /// solo の下ドック（ターミナル）。編隊の下段と同じ `bottom_height` を上縁ドラッグで共有する
@@ -2162,6 +2204,47 @@ impl Workspace {
                 self.terminal_dock
                     .clone()
                     .cached(StyleRefinement::default().flex().flex_col().size_full()),
+            )
+    }
+
+    /// 右に置いたターミナル（`terminal_position: "right"`）。左縁ドラッグで幅を変える
+    /// （`side_terminal_width`・中身の列に `MIN_CENTER_WIDTH` は残す）。
+    fn render_side_terminal_dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        div()
+            // 幅は好みの値。入りきらない窓では縮む（flex の既定の shrink）が、最小幅は守る。
+            .flex_grow_0()
+            .flex_shrink_1()
+            .w(px(self.chrome.side_terminal_width))
+            .min_w(px(SIDE_TERMINAL_MIN))
+            .h_full()
+            .flex()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("side-terminal-resize")
+                    .w(px(RESIZE_HANDLE_WIDTH))
+                    .h_full()
+                    .flex_none()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(theme.border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                            this.chrome.resizing_side_terminal = true;
+                            this.chrome.resize_start_x = f32::from(event.position.x);
+                            this.chrome.resize_start_width = this.chrome.side_terminal_width;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                div().flex_1().min_w_0().h_full().flex().flex_col().child(
+                    self.terminal_dock
+                        .clone()
+                        .cached(StyleRefinement::default().flex().flex_col().size_full()),
+                ),
             )
     }
 

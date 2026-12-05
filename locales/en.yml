@@ -339,6 +339,7 @@ cmd:
   theme_selector: "View: Switch theme"
   project_color: "View: Change project color"
   toggle_terminal: "View: Terminal"
+  toggle_terminal_position: "Terminal: Switch between bottom and right"
   new_terminal_tab: "Terminal: New terminal in the editor area"
   move_terminal_to_editor: "Terminal: Move terminal into the editor area"
   toggle_floating_terminal: "Terminal: Floating terminal (from anywhere)"
@@ -1115,6 +1116,7 @@ settings:
   pref_terminal_scrollback: Terminal scrollback
   terminal_scrollback_lines: "%{n} lines"
   pref_terminal_cursor: Terminal cursor
+  pref_terminal_position: Terminal position
   pref_terminal_color_scheme: Terminal colors
   pref_ghostty_import: Import from Ghostty
   pref_ghostty_import_sub: "Imports font, size, cursor and colors"
@@ -1143,6 +1145,8 @@ settings:
   terminal_cursor_block: Block
   terminal_cursor_bar: Bar
   terminal_cursor_underline: Underline
+  terminal_position_bottom: Bottom
+  terminal_position_right: Right
   pref_tabs_view: Thread tabs
   tabs_view_bar: Bar
   tabs_view_list: List
