@@ -20,7 +20,10 @@
 #
 #   scripts/bundle-windows.ps1                    # ビルドから全部
 #   scripts/bundle-windows.ps1 -SkipBuild         # ビルド済みを使って並べ直すだけ
-#   scripts/bundle-windows.ps1 -SkipBuild -SkipRelay -TargetDir target   # CI（release.yml）
+#   scripts/bundle-windows.ps1 -SkipBuild -TargetDir target   # CI（release.yml）
+#
+# スマホ連携のホスト（`ne remote`）は necoder.exe に入っている（remote_control crate）。2026-12-10 まで
+# 同梱していた control/host.mjs と、利用者の Node.js は要らない。
 #
 # インストーラには Inno Setup 6 が要る（`winget install -e --id JRSoftware.InnoSetup`）。
 # 見つからなければ zip だけ作って警告する（-RequireInstaller で失敗にする・CI はこちら）。
@@ -33,8 +36,6 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
-    # relay（Remote control の host.mjs）のビルドを飛ばす。CI は前のステップで済ませている。
-    [switch]$SkipRelay,
     # インストーラを作れなかったら失敗にする（CI 用）。
     [switch]$RequireInstaller,
     # cargo の target ディレクトリ（既定は静的 CRT 専用の target-win-dist）。
@@ -90,19 +91,6 @@ if ($vcruntime) {
 }
 Write-Host "VCRUNTIME / MSVCP 依存なし（OK）"
 
-if (-not $SkipRelay) {
-    Push-Location 'relay'
-    try {
-        & npm.cmd ci
-        if ($LASTEXITCODE -ne 0) { throw 'Remote host の依存インストールに失敗しました' }
-        & npm.cmd run build
-        if ($LASTEXITCODE -ne 0) { throw 'Remote host のビルドに失敗しました' }
-    } finally { Pop-Location }
-}
-foreach ($built in 'relay/dist/host.mjs', 'relay/dist/THIRD_PARTY_LICENSES.txt') {
-    if (-not (Test-Path $built)) { throw "$built がありません（relay をビルドすること）" }
-}
-
 # ── stage: zip とインストーラの共通の中身 ──
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $stage = Join-Path $OutDir 'stage'
@@ -115,8 +103,6 @@ Copy-Item 'scripts/windows/README-Windows.txt' $stage
 Copy-Item 'scripts/windows/ne.cmd' $stage
 Copy-Item 'LICENSE', 'THIRD_PARTY_NOTICES.md' $stage
 Copy-Item 'third_party/licenses' (Join-Path $stage 'licenses') -Recurse
-New-Item -ItemType Directory -Path (Join-Path $stage 'control') -Force | Out-Null
-Copy-Item 'relay/dist/host.mjs', 'relay/dist/THIRD_PARTY_LICENSES.txt' (Join-Path $stage 'control')
 
 # ── Remote SSH の接続先に置く Linux 用 remote-server（docs/REMOTE-CHANNEL.md §3）──
 # 接続の bootstrap が `<exe のフォルダ>/remote/<triple>/` から探して、同じ接続の中で送り込む。

@@ -52,7 +52,6 @@ use chrome::terminal_on_right;
 mod client_decorations;
 mod commands;
 mod control_ipc;
-mod control_transport;
 mod control_view;
 mod dev_probes;
 mod dock_badge;
@@ -117,6 +116,7 @@ pub use quit_guard::{quit_now, request_quit, AppStorage};
 pub use system_notifications::install_agent_notifications;
 pub use terminal_settings::install_terminal_settings;
 // 制御 IPC の足回り（unix socket / 名前付きパイプ）。CLI 側（necoder の fleet.rs）も使う。
+// 実体は GPUI を知らない `control_transport` crate（スマホ連携のホスト `remote_control` も同じ物を使う）。
 pub use control_transport::{ControlListener, ControlStream};
 mod captain;
 mod captain_proposals;

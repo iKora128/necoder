@@ -509,3 +509,18 @@ Lapceが速いエディタをFloemで作れている＝**GPUI以外でも同じ�
 - **Chat にシェルを持たせる・実行は毎回確認（2026-11-06・本人判断・2026-09-18 の「Bash は入れない」を改める）** — Chat で Tailscale の診断を相談したら、AI が「ターミナルで実行して出力を貼ってください」と返した。Chat がコマンドを走らせられないためで、本人は「エディタの ACP も同じでは」「Bypass なら確認なし、それ以外は確認で足りる」と判断した。
   見直した根拠: ① 2026-09-18 の「Bash を入れるとコーディングエージェントに戻る」は、プロンプトの差し替えと道具の絞り込みを同時に変えた実験で、Bash 単独の効果は測っていなかった。② プロンプトインジェクションの危険はエディタのスレッドにも同じだけあり、そこでは毎回の確認で受け入れている。他社（Claude Code・OpenAI Dots・Meta Muse Code）もシェルは渡したうえで確認や隔離で囲っている。
   決めたこと: ① Claude は `tools` に `Bash`、Codex は `features.shell_tool=true`。② 実行は場所で裁かず毎回聞く。「このチャットでは以後許可」は出さない。③ bypass では聞かない（2026-11-04 の決定どおり特別扱いしない）。④ 許可したコマンドには「書けるのはフォルダ + 添付」の制限が効かない。エディタと同じ状態として受け入れる。⑤ コーディングに使わせないのはプロンプトの役目（ビルド・テスト・雛形と成果物づくりにはコマンドを使わない）。挙動は `probe_chat_preset` に「相談ではコマンドを走らせない」「この Mac を調べる依頼では自分で走らせる」を足して確かめ、Claude 14 項目・Codex 5 項目が通った。⑥ Codex の `read-only` は読むだけのコマンドを自分の sandbox で聞かずに走らせる。エディタの Codex と同じなので揃えない。⑦ 確認の途中で、Claude Code 本体の Chrome 連携が Chat に漏れ込んでいたと分かったので、`CLAUDE_CODE_ENABLE_CFC=0` で切った。正は `CHAT.md` §3.2・§5・§7。
+- **スマホ連携のホストを Rust へ移し、necoder のバイナリだけで動かす（2026-12-10・本人の方針「CLI は Go や Rust の静的リンクなシングルバイナリであるべき」）** —
+  `ne remote` のホストは Node.js（`relay/host`・esbuild で `control/host.mjs` に束ねて同梱）で、使う側に Node.js 22 以上を
+  求めていた。PC 側でそれを求めていたのはここだけ。`crates/remote_control`（GPUI を知らない crate）へ書き直し、
+  `necoder remote …` がそれを直接呼ぶ。常駐の `serve` は同じ実行ファイルを `remote serve` で切り離して起こす。
+  決めたこと: ① **PWA との通信契約は変えない**。`relay/public/crypto.mjs` を乱数と使い捨て鍵だけ固定して動かした
+  テストベクタ（`crates/remote_control/testdata/vectors.json`）を両側のテストが確かめる（crypto.mjs を変えたら relay の
+  `npm test` が落ちる）。② E2E と Web Push の暗号は RustCrypto（p256 / hkdf / hmac / aes-gcm / sha2・純 Rust）。
+  TLS は rustls + ring（C と asm を静的リンク・OpenSSL 不要）。aws-lc-rs は OpenSSL ライセンスの部分を含み AGPL の配布と
+  相容れないので採らない（rustls 0.23.48 は post-quantum の鍵交換が無いことを理由に ring の既定 provider を deprecated に
+  したが、中身は TLS の内側の E2E でも守っている）。証明書は OS の検証器（rustls-platform-verifier）— ほかの HTTPS で使う
+  curl と同じく OS に入れた CA が効く。③ 状態ファイル（置き場・形式・0700/0600・Windows の ACL）、管理用の口（unix socket /
+  名前付きパイプ・`adminToken`）、GUI との IPC は旧ホストと同じ — Node.js 版が書いた `~/.necoder/remote` をそのまま読み、
+  ペアリング済みの端末を作り直させない。GUI との IPC の足回りは GUI と同じ `control_transport`（workspace の内側から
+  独立した crate へ出した）。④ 旧ホストのテスト（bridge / host-lifecycle / platform）は Rust へ移し、ブラウザ試験・撮影・
+  本番の疎通確認は GUI を含まないホストの example（`remote_host`）を偽の GUI と動かす（`relay/test/rust-host.mjs`）。

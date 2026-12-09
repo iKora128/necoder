@@ -5,7 +5,7 @@
 
 ## このチェックアウトから使う
 
-Node.js 22 以上が必要です。この Mac の relay 接続設定と Cloudflare secret は設定済みです。
+ホストは necoder 本体に入っていて（`ne remote`・`crates/remote_control`）、Node.js は要りません（2026-12-10 まで 22 以上が必要だった）。この Mac の relay 接続設定は設定済みです。
 起動中の旧 necoder を保存して終了し、更新ビルドを起動します（既存のユーザーアプリは実装作業で終了・上書きしていません）。
 
 ```sh

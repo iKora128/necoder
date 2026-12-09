@@ -7,8 +7,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readFile } from 'node:fs/promises';
 import { webkit, devices } from '@playwright/test';
-import webpush from 'web-push';
-import { Bridge } from '../host/bridge.mjs';
+import { startHost } from './rust-host.mjs';
 
 // `--名前 値` / 値の無い `--名前` は true（例: `--sheets` = 設定と新規スレッドのシートも撮る）。
 const options = Object.fromEntries(process.argv.slice(2).reduce((pairs, value, index, all) => value.startsWith('--')
@@ -33,17 +32,15 @@ for (let attempt = 0; ; attempt++) {
   await new Promise(resolve => setTimeout(resolve, 500));
 }
 
-const bridge = new Bridge({ origin: 'http://localhost:8791', name: 'Preview Mac', vapid: webpush.generateVAPIDKeys() }, [], {
-  persist: async () => {}, persistReceipts: async () => {},
-  ipc: async (method, params) => {
+// 本物のホスト（Rust・`necoder remote` と同じ物）を、偽の GUI と隔離した状態で動かす（test/rust-host.mjs）。
+const host = await startHost({ origin: 'http://localhost:8791', name: 'Preview Mac',
+  gui: async (method, params) => {
     if (method === 'remote_snapshot') return structuredClone(snapshot);
     if (method === 'remote_thread') return structuredClone(details[params.thread_id] ?? { error: 'thread_not_found' });
     if (method === 'remote_get_diff') return { diff: 'diff --git a/src/main.rs b/src/main.rs\n-old\n+new', tracked_only: true };
     return { accepted: true };
   },
 });
-await bridge.poll();
-const poller = setInterval(() => bridge.poll().catch(console.error), 200);
 
 const browser = await webkit.launch();
 try {
@@ -53,7 +50,7 @@ try {
   const shot = async name => { await page.screenshot({ path: `${out}/${name}.png` }); console.log(`${out}/${name}.png`); };
   await page.goto('http://localhost:8791/');
   await shot('0-welcome');
-  const pairing = await bridge.pair('Preview', snapshot.projects.map(project => project.id));
+  const pairing = await host.pair('Preview', snapshot.projects.map(project => project.id));
   // 同じ文書への fragment 遷移は再読込されない（ペアリングが走らない）ので一度離れる。
   await page.goto('about:blank');
   await page.goto(pairing.url);
@@ -65,11 +62,11 @@ try {
   await page.waitForTimeout(800);
   await shot('1-home');
   await page.screenshot({ path: `${out}/1-home-full.png`, fullPage: true });
-  // fixture の `later`: 撮った後にターンを進めて「新着」の出方を見る。
+  // fixture の `later`: 撮った後にターンを進めて「新着」の出方を見る（ホストは 1.5 秒ごとに GUI を見る）。
   if (later?.length) {
     for (const change of later) for (const project of snapshot.projects) for (const thread of project.threads)
       if (thread.id === change.thread) thread.turn_id = change.turn_id;
-    await page.waitForTimeout(800);
+    await page.waitForTimeout(2000);
     await shot('1-home-later');
   }
   // `--thread 名前の一部,名前の一部`: 一覧から開いて撮る（`--pages N` で最新から上へ N 画面）。
@@ -111,6 +108,6 @@ try {
   }
 } finally {
   await browser.close();
-  clearInterval(poller); bridge.stop(); stopRelay();
+  await host.stop(); stopRelay();
 }
 process.exit(0);

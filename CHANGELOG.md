@@ -9,11 +9,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Terminal on the right**: Settings › Behavior & editor › "Terminal position" puts the terminal to the right of the editor (or of the conversation in AI full screen) instead of below it. Drag its left edge to change the width. The palette command "Terminal: Switch between bottom and right" flips it too.
 
+### Changed
+
+- **Mobile access no longer needs Node.js**: the phone connection host (`ne remote`, Settings › Phone connection) now runs inside the necoder app itself. Node.js 22+ is no longer required, and the app no longer ships `control/host.mjs`. Your relay settings and device list stay as they are. A phone paired earlier keeps working unless its relay room expired after 30 days without the host running; pair it again in that case.
+
 ### 日本語
 
 ### 追加
 
 - **ターミナルを右に置ける**: 設定 › 動作とエディタ の「ターミナルの位置」で「右」を選ぶと、ターミナルがエディタ（AI 全画面なら会話）の右に並びます。幅は左端をドラッグして変えられます。パレットの「ターミナル: 下と右を切り替え」でも切り替えられます。
+
+### 変更
+
+- **スマホ連携に Node.js が要らなくなりました**: スマホと繋ぐホスト（`ne remote`・設定 › スマホ連携）が necoder 本体の中で動くようになり、Node.js 22 以上は要らなくなりました。`control/host.mjs` も同梱しなくなりました。リレーの設定と登録済みの端末はそのまま使えます。ただし、ホストが動かないまま 30 日を過ぎてリレーの部屋が期限切れになった端末は、もう一度ペアリングしてください。
 
 ## [0.1.43] - 2026-12-06
 

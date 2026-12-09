@@ -9,8 +9,10 @@
 #   install.sh                    ~/.local へ入れる（sudo 不要・scripts/linux/install.sh）
 #   remote/<triple>/necoder-remote-server   Remote SSH の接続先へ送り込む Linux 用サーバ
 #                                 （host::ssh_link の `<exe のフォルダ>/remote/<triple>/` 探索先）
-#   control/host.mjs              Remote control（`ne remote`・cli.rs の `<exe のフォルダ>/control/`）
 #   LICENSE / THIRD_PARTY_NOTICES.md / licenses/
+#
+# スマホ連携のホスト（`ne remote`）は本体に入っている（remote_control crate・2026-12-10 まで同梱していた
+# control/host.mjs と Node.js は要らない）。
 #
 # Linux 用 remote server は `target/<triple>/release/necoder-remote-server` から拾う。
 # `NECODER_REQUIRE_REMOTE_SERVERS=1`（CI）なら無い時に止める。
@@ -37,13 +39,9 @@ fi
 BIN=target/release/necoder
 test -x "$BIN" || { echo "error: $BIN が無い" >&2; exit 1; }
 
-if [ ! -f relay/dist/host.mjs ]; then
-    (cd relay && npm ci && npm run build)
-fi
-
 STAGE=dist/linux-stage/necoder
 rm -rf dist/linux-stage
-mkdir -p "$STAGE/control" "$STAGE/licenses"
+mkdir -p "$STAGE/licenses"
 cp "$BIN" "$STAGE/necoder"
 strip "$STAGE/necoder" 2>/dev/null || true
 cp scripts/linux/install.sh "$STAGE/install.sh"
@@ -51,7 +49,6 @@ chmod +x "$STAGE/install.sh" "$STAGE/necoder"
 cp LICENSE "$STAGE/LICENSE"
 cp THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
 cp third_party/licenses/*.txt "$STAGE/licenses/"
-cp relay/dist/host.mjs relay/dist/THIRD_PARTY_LICENSES.txt "$STAGE/control/"
 
 for triple in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
     artifact="target/$triple/release/necoder-remote-server"

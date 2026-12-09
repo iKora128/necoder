@@ -1,10 +1,10 @@
 # necoder Remote
 
-Mac / Windows に対応。Node.js 22 以上が必要です。Windows では既存 GUI と同じユーザー別名前付きパイプへ接続します。
-ホストの保存先は `%LOCALAPPDATA%\necoder\remote`。Windows の ACL を作成ユーザーと SYSTEM に限定し、ホスト管理 API にも端末内の秘密による認証を要求します。
-Windows 配布 zip の `control/host.mjs` とライセンスを exe の隣へ同梱します。Mac で Windows 用のパス生成はテストしていますが、Windows 実機での起動・ACL・パイプ接続の確認は別途必要です。
+Mac / Windows に対応。PC 側のホストは necoder 本体に入っていて（`ne remote`・`crates/remote_control`・Rust）、**Node.js などの実行環境は要りません**（2026-12-10 まで Node.js 22 以上が必要だった）。
+Windows では既存 GUI と同じユーザー別名前付きパイプへ接続します。ホストの保存先は `%LOCALAPPDATA%\necoder\remote`。Windows の ACL を作成ユーザーと SYSTEM に限定し、ホスト管理 API にも端末内の秘密による認証を要求します。
+Windows も `necoder.exe` だけで動きます（以前 exe の隣へ同梱していた `control/host.mjs` は不要）。名前付きパイプの管理用の口は Windows の CI（`cargo test --workspace`）で確かめていますが、Windows 実機での起動・ACL・GUI との接続の確認は別途必要です。
 `ne remote ...` が未インストールなら `necoder.exe remote ...` を使用できます。
-IPC の仕様は [Node.js](https://nodejs.org/api/net.html)、ACL は [Microsoft Set-Acl](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.security/set-acl) を参照。
+GUI との IPC は GUI と同じ口（`crates/control_transport`・unix socket / 名前付きパイプ）、ACL は [Microsoft の DirectorySecurity](https://learn.microsoft.com/en-us/dotnet/api/system.security.accesscontrol.directorysecurity) を参照。
 
 Mac の necoder をスマホの PWA から操作する独立した Cloudflare Worker。
 既存の necoder.com の LP は変更せず、control.necoder.com に配置します。
@@ -17,7 +17,7 @@ Mac に受信用ポートや SSH を公開しません。コード実行・セ�
 
 ## セットアップ
 
-使う側に必要なのは **Node.js 22 以上と更新版 necoder だけ**です。アカウント登録も Cloudflare も要りません。
+使う側に必要なのは **更新版 necoder だけ**です。Node.js も、アカウント登録も Cloudflare も要りません。
 
 ```sh
 ne remote init
@@ -64,7 +64,7 @@ ne remote revoke <device-id>
 ne remote stop
 ```
 
-開発時は `ne remote` の代わりに `node relay/dist/host.mjs` を使えます。
+開発時は `ne remote` の代わりに `cargo run -p necoder -- remote …`、GUI を含まない `cargo run -p remote_control --example remote_host -- …` を使えます。
 `init` は既存の設定・鍵を上書きしません。設定は `~/.necoder/remote/config.json`、端末情報は `devices.json` に保存（ディレクトリ 0700、ファイル 0600）。
 `pair` はホストを必要に応じてバックグラウンド起動します。Mac 再起動後は `ne remote start` を実行してください。
 `NECODER_REMOTE_HOME` でホストの状態保存先、`NECODER_GUI_SOCK` で接続先 GUI socket / 名前付きパイプを変更できます。GUI の `NECODER_HOME` は IPC のパスを変えません。
@@ -82,7 +82,7 @@ QR の中身はこの origin のペアリング URL 以外を受け付けませ�
 更新版の歯車メニューにある「スマホ連携」から、ターミナルなしでQRを発行できます。
 発行時に開いている全プロジェクトを共有します。画面からURLのコピー、QRの非表示、再発行が可能です。
 QRは5分で自動的に表示を終了します。「隠す」だけでは未使用QRは期限まで有効です。
-初回ホスト設定と Node.js 22+ は必要です。設定画面で発行したQR画像やURLをファイルやログへ出力しません（接続鍵の保護ファイル保存は従来どおり行います）。
+初回ホスト設定（`ne remote init`）は必要です。設定画面で発行したQR画像やURLをファイルやログへ出力しません（接続鍵の保護ファイル保存は従来どおり行います）。
 
 プロジェクト / スレッド一覧、直近の会話、指示送信、新規スレッド（エージェント・モデル・思考量・権限モードを選べる）、スレッドの設定の変更、実行中断、追跡ファイルの Git diff、今回だけの実行許可・拒否、選択式質問への回答に対応します。
 常時許可、任意 shell、任意ファイルの読み書き、設定変更は公開 API に含めません。
@@ -111,6 +111,7 @@ Mac が 30 日間 room を更新できないと relay room は期限切れにな
 ## セキュリティと運用
 
 ペアリングの共有秘密で相互認証し、接続ごとの P-256 ECDH + HKDF + 方向別 AES-GCM を使用します。
+PWA（`public/crypto.mjs`）とホスト（`crates/remote_control` の `channel`）の値の一致は `crates/remote_control/testdata/vectors.json` で固定しています（`scripts/remote-vectors.mjs` が crypto.mjs そのものから作り、`npm test` と `cargo test -p remote_control` の両方が確かめる）。
 連番とセッション識別子で改ざん・再送・別接続からの流用を拒否します。ペアリング成功時に QR の秘密を別の長期鍵へ置換します。
 Cloudflare は通信内容の復号鍵を持ちませんが、接続元・時刻・通信量は観測でき、通信を止めることはできます。
 PWA の配信元や Cloudflare アカウントを乗っ取られると、改変 JS によって端末内の鍵を盗まれるリスクは残ります。
@@ -132,9 +133,10 @@ npx playwright install chromium webkit
 npm run test:browser
 ```
 
-ブラウザ統合テストはローカル Worker と隔離された fake GUI を起動し、ペアリング・操作・切断復旧・承認・失効を検証します。
+ブラウザ統合テストはローカル Worker と隔離された fake GUI、本物のホスト（`cargo build -p remote_control --example remote_host`・`test/rust-host.mjs`）を起動し、ペアリング・操作・切断復旧・承認・失効を検証します。
+ホストの単体試験（暗号のテストベクタ・命令の検査・受付記録・Push・状態ファイル・管理用の口）は `cargo test -p remote_control` です。
 `npm run test:native` は `target/debug/necoder` を一時設定・一時 Git repo で起動し、実 GUI IPC を検証します（Mac 専用。ユーザーの GUI を終了しません）。
-`npm run test:production` は設定済みの本番 relay に一時 room を作成し、ダミー状態の暗号化通信と不正命令拒否を検証した後、room を削除します。実プロジェクトや登録済み端末を操作しません。
+`npm run test:production` は本番 relay（`NECODER_RELAY_ORIGIN` で変更可）に隔離した状態の本物のホストから一時 room を作成し、ダミー状態の暗号化通信と不正命令拒否を検証した後、room を削除します。実プロジェクトや登録済み端末を操作しません。
 実機 iPhone のホーム画面インストール、通知許可 / 配信、OS バックグラウンド復帰は別途実機で確認してください。
-アプリ配布時は scripts/bundle-mac.sh がホストを Resources/control/host.mjs に同梱します（実行には Node.js が必要）。
+ホストは necoder 本体に入っているので、アプリの配布物（.app / zip / tar.gz）に同梱する物はありません。
 公開する relay の対応ソースはビルド時に source.tar.gz として生成し、PWA からダウンロードできます。

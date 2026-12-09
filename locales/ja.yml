@@ -1240,8 +1240,6 @@ settings:
   remote_err_not_initialized: スマホ連携がまだ初期化されていません。ターミナルで `ne remote init` を実行してください。
   remote_err_relay_busy: 中継サーバが混み合っています。1分ほど置いてからもう一度発行してください。
   remote_err_device_limit: 登録済みの端末が上限（8台）です。使っていない端末を削除してから発行してください。
-  remote_err_node: Node.js 22以降が見つかりません。インストールしてから発行してください。
-  remote_err_host_missing: スマホ連携に必要なファイルがありません。necoder を再インストールしてください。
   remote_err_host_start: Remoteホストを起動できませんでした。`~/.necoder/remote/host.log` に理由が残ります。
   remote_err_relay: 中継サーバに接続できませんでした。ネット接続を確認してもう一度お試しください。
   remote_err_timeout: 発行が時間内に終わりませんでした。もう一度お試しください。

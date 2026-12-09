@@ -21,6 +21,8 @@ runtime-shaders = ["gpui_platform/runtime_shaders"]
 child_process.workspace = true
 paths.workspace = true
 cli_shim.workspace = true
+# `necoder remote …`（スマホ連携のホスト。2026-12-10 まで Node.js で動かしていた物）
+remote_control.workspace = true
 # `necoder skills …`（エージェント向け skill の配布と一覧。設定画面と共有）
 agent_skills.workspace = true
 anyhow.workspace = true
