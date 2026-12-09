@@ -372,6 +372,8 @@ fn counts_leading_zero_bits_like_the_worker() {
     }
 }
 
+/// ペアリング済みの端末（スリープの抑止の試験だけが使う・mac 専用）。
+#[cfg(target_os = "macos")]
 fn paired() -> Device {
     Device {
         paired: true,

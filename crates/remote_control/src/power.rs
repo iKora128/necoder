@@ -112,7 +112,8 @@ impl WakeLock {
         Ok(WakeLock { child })
     }
 
-    #[cfg(test)]
+    /// 試験用（スリープの抑止の試験は mac でだけ走る）。
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn id(&self) -> u32 {
         self.child.id()
     }
