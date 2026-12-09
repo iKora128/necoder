@@ -9,7 +9,7 @@ use std::time::Instant;
 
 /// 「登録済みの端末」を読み直す間隔（ページが表示されている間だけ）。
 const DEVICE_REFRESH: Duration = Duration::from_secs(5);
-/// ホストが受け付ける端末の種類（`relay/host/bridge.mjs` の `DEVICE_MODELS` と同じ）。
+/// ホストが受け付ける端末の種類（`remote_control` crate の `DEVICE_MODELS` と同じ）。
 const DEVICE_MODELS: &[&str] = &["iPhone", "iPad", "Android", "Mac", "Windows", "Linux"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,9 +183,8 @@ fn parse_pairing(bytes: &[u8]) -> anyhow::Result<Pairing> {
     })
 }
 
-/// 画面に出してよい失敗コード。`relay/host`（cli.mjs / bridge.mjs）と `necoder remote`
-/// が返す語をそのまま並べる。**ここに無い文字列は一切画面に出さない** — 生の stderr には
-/// ペアリング URL やローカルのパスが混ざり得るため。
+/// 画面に出してよい失敗コード。`necoder remote`（`remote_control` crate）が返す語をそのまま並べる。
+/// **ここに無い文字列は一切画面に出さない** — 生の stderr にはペアリング URL やローカルのパスが混ざり得るため。
 const KNOWN_FAILURES: &[&str] = &[
     "necoder_not_running_or_update_required",
     "open_a_project_first",
@@ -193,9 +192,6 @@ const KNOWN_FAILURES: &[&str] = &[
     "device_limit_revoke_unused_devices",
     "host_startup_failed",
     "local_auth_required",
-    "node_missing",
-    "host_not_bundled",
-    "host_not_built",
     // 429 は "room_create_" より前に置く（known_failure は先に一致した要素を返す）。
     "room_create_429",
     "room_create_",
@@ -218,8 +214,6 @@ fn failure_message(code: &str) -> String {
         "open_a_project_first" => "settings.remote_err_no_project",
         "run_init_first" => "settings.remote_err_not_initialized",
         "device_limit_revoke_unused_devices" => "settings.remote_err_device_limit",
-        "node_missing" => "settings.remote_err_node",
-        "host_not_bundled" | "host_not_built" => "settings.remote_err_host_missing",
         "host_startup_failed" | "local_auth_required" => "settings.remote_err_host_start",
         "remote_timeout" | "ipc_timeout_outcome_unknown" => "settings.remote_err_timeout",
         "invalid_pairing" | "invalid_qr" | "expired_pairing" => "settings.remote_err_bad_payload",
@@ -782,7 +776,7 @@ mod tests {
         );
     }
 
-    /// 原因ごとに違う一文を出す（「Node.js 22 以降」を全部の失敗に貼らない）。
+    /// 原因ごとに違う一文を出す（同じ総称の一文を全部の失敗に貼らない）。
     #[test]
     fn failures_map_to_their_own_message() {
         let generic = failure_message("pairing_failed");

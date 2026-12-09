@@ -15,6 +15,9 @@
 //! 守っている「守るべき操作（spawn / send / 遷移）の単一経路」が崩れるため。
 //!
 //! パスの決定は `paths` crate（§D1）。この層は「渡されたパスで待つ／繋ぐ」だけを担う。
+//!
+//! 2026-12-10 に workspace の内側から独立した crate へ出した。スマホ連携のホスト（`remote_control`・
+//! `necoder remote`）も GUI と同じ口で GUI に繋ぎ、自分の管理用の口を待ち受けるため（GPUI を引かせない）。
 
 use std::io::{self, Read, Write};
 use std::path::Path;

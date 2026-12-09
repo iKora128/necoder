@@ -98,6 +98,11 @@ Name: "addtopath"; Description: "{cm:TaskAddToPath}"; GroupDescription: "{cm:Tas
 Source: "{#StageDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\*"; Excludes: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; 2026-12-10 まで同梱していたスマホ連携の Node.js ホスト（control\host.mjs）。今は necoder.exe に入っているので、
+; 上書きインストールで古いフォルダが残らないように消す。
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\control"
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon

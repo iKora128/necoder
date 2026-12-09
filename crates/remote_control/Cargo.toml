@@ -1,0 +1,47 @@
+[package]
+name = "remote_control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/remote_control.rs"
+
+# スマホ連携のホスト（`necoder remote`）。2026-12-10 に Node.js のホスト（relay/host）から移した。
+# GPUI を知らない（GUI とは制御 IPC で話す）。necoder 本体のバイナリに入り、別の実行環境を要らない。
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+child_process.workspace = true
+control_transport.workspace = true
+getrandom.workspace = true
+paths.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+# E2E（PWA と同じ通信契約）と Web Push（VAPID・aes128gcm）
+p256.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+aes-gcm.workspace = true
+subtle.workspace = true
+# リレーとの通信（WebSocket / HTTPS）
+tungstenite.workspace = true
+httparse.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+qrcode.workspace = true
+
+# デーモン化（setsid）・ホスト名・シグナル
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# ホスト名（GetComputerNameExW）
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+# 生成した QR が読めることを確かめる（テストだけ）。
+rqrr = { version = "0.11", default-features = false }
