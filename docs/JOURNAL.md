@@ -4602,5 +4602,5 @@
   - p256 0.13 の crypto-bigint 0.5 に RUSTSEC-2026-0387（定数時間でない演算）。0.14 へ上げた（digest 0.11 系が木に並ぶ）。tungstenite は 0.30 だと sha1 0.11 / rand 0.10 を引くので 0.29
   - 止める時、管理用の口の accept を自分で繋いで起こしてから join していたが、口のファイルを外から消されると起こせずに固まった（`npm run test:production` で発見）。待つのを 1 秒に区切り、回帰テスト `stops_even_when_the_admin_socket_file_was_removed`
   - Playwright の `/disconnect` を「ホストを落として起こし直し終えるまで待つ」にすると、PWA が戻った後に「PC に接続できません」を探して落ちる。落としたところで返し、裏で 2 秒後に起こし直す
-  - cargo-deny の advisories には serde_json 1.0.150 の 3 件（RUSTSEC-2026-0649 / 0650 / 0659）が main から残っている（このブランチでは触っていない）
-- 次: Windows 実機での `ne remote`（起動・ACL・GUI との接続）、本人のスマホ（ペアリング済みの端末）での実機確認、serde_json の更新（別件）
+  - cargo-deny の advisories に serde_json 1.0.150 の 3 件（RUSTSEC-2026-0649 / 0650 / 0659）が main から出ていた（CI の audit-deps が赤い）。同じブランチの別コミットで 1.0.157 へ上げた（Cargo.lock だけ・ほかの依存は動かない）
+- 次: Windows 実機での `ne remote`（起動・ACL・GUI との接続）、本人のスマホ（ペアリング済みの端末）での実機確認
