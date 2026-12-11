@@ -1298,6 +1298,7 @@ explorer:
   back_to_project: Back to project
   view_tree: Tree view
   view_columns: Column view (Finder-like)
+  view_columns_windows: Column view
   view_icons: Icon view
   ctx_open_here: Open as project here
   ctx_open_window: Open in new window
@@ -1305,6 +1306,7 @@ explorer:
   ctx_open_default: Open with default app
   ctx_open_web_tab: Open in Web tab (Design mode)
   ctx_reveal: Reveal in Finder
+  ctx_reveal_windows: Show in Explorer
   ctx_new_file: New file
   ctx_new_dir: New folder
   drop_exists: An item with the same name already exists at the destination
@@ -1581,6 +1583,7 @@ toast:
   reveal: Reveal in Finder ›
   remote_devices: Review devices ›
   remote_device_added: "A new device (%{model}) was paired for phone access"
+  reveal_windows: Show in Explorer ›
 review:
   tab_title: Review
   compare: Compare

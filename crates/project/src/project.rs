@@ -2914,31 +2914,82 @@ fn parse_trash_destination(printed: &str, original: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R`。
+/// [`reveal_in_finder_local`] のメニュー文言のキー（macOS = Finder / Windows = エクスプローラー）。
+pub const REVEAL_LABEL_KEY: &str = if cfg!(target_os = "windows") {
+    "explorer.ctx_reveal_windows"
+} else {
+    "explorer.ctx_reveal"
+};
+
+/// [`reveal_in_finder_local`] へ誘うトーストの文言のキー（[`REVEAL_LABEL_KEY`] と同じ出し分け）。
+pub const REVEAL_TOAST_KEY: &str = if cfg!(target_os = "windows") {
+    "toast.reveal_windows"
+} else {
+    "toast.reveal"
+};
+
+/// Finder で対象を表示（親フォルダを開いて選択状態にする）。macOS の `open -R` / Windows の
+/// `explorer /select,`。
 pub fn reveal_in_finder_local(path: &Path) -> Result<()> {
     anyhow::ensure!(path.exists(), "存在しない: {}", path.display());
-    let status = child_process::command("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .status()
-        .context("open の起動に失敗")?;
-    anyhow::ensure!(status.success(), "Finder 表示が失敗: {}", path.display());
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // explorer は `/select,"<パス>"` を 1 つの塊として読む。Rust の既定の引用では引数ごと
+        // `"/select,C:\a b"` と包まれ、空白を含むパスが選択されないので、生のまま渡す。
+        let path = windows_shell_path(path);
+        child_process::command("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .status()
+            .context("explorer の起動に失敗")?;
+        // explorer は成功しても終了コード 1 を返すので、起動できたかだけを見る。
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let status = child_process::command("/usr/bin/open")
+            .arg("-R")
+            .arg(path)
+            .status()
+            .context("open の起動に失敗")?;
+        anyhow::ensure!(status.success(), "Finder 表示が失敗: {}", path.display());
+        Ok(())
+    }
 }
 
-/// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder）。macOS の `open`。
+/// OS の既定アプリで開く（ファイル=関連付けアプリ / フォルダ=Finder・エクスプローラー）。macOS の
+/// `open` / Windows の `explorer`。
 pub fn open_with_default_app_local(path: &Path) -> Result<()> {
     anyhow::ensure!(path.exists(), "存在しない: {}", path.display());
-    let status = child_process::command("/usr/bin/open")
-        .arg(path)
-        .status()
-        .context("open の起動に失敗")?;
-    anyhow::ensure!(
-        status.success(),
-        "既定アプリでの起動が失敗: {}",
-        path.display()
-    );
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        child_process::command("explorer.exe")
+            .arg(windows_shell_path(path))
+            .status()
+            .context("explorer の起動に失敗")?;
+        // explorer は成功しても終了コード 1 を返すので、起動できたかだけを見る。
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let status = child_process::command("/usr/bin/open")
+            .arg(path)
+            .status()
+            .context("open の起動に失敗")?;
+        anyhow::ensure!(
+            status.success(),
+            "既定アプリでの起動が失敗: {}",
+            path.display()
+        );
+        Ok(())
+    }
+}
+
+/// explorer に渡すパス。エージェントが書いた `C:/Users/...` のような `/` 区切りを explorer は
+/// 読めない（別の場所を開く）ので `\` に揃える。
+#[cfg(target_os = "windows")]
+fn windows_shell_path(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().replace('/', "\\"))
 }
 
 // ── ファイル監視（watch 基盤・M10） ──

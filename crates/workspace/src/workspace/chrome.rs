@@ -975,7 +975,7 @@ impl Workspace {
         if is_local {
             let reveal_path = path.clone();
             menu_box = menu_box.child(
-                item("tab-ctx-reveal", i18n::t!("explorer.ctx_reveal")).on_mouse_down(
+                item("tab-ctx-reveal", i18n::t!(project::REVEAL_LABEL_KEY)).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _window, cx| {
                         if let Err(error) = project::reveal_in_finder_local(&reveal_path) {

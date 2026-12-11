@@ -178,7 +178,7 @@ impl AgentPanel {
             previous = Some(action);
             let (id, label) = match action {
                 LinkMenuAction::Open => ("link-menu-open", i18n::t!("explorer.ctx_open")),
-                LinkMenuAction::Reveal => ("link-menu-reveal", i18n::t!("explorer.ctx_reveal")),
+                LinkMenuAction::Reveal => ("link-menu-reveal", i18n::t!(project::REVEAL_LABEL_KEY)),
                 LinkMenuAction::OpenWithDefaultApp => (
                     "link-menu-open-default",
                     i18n::t!("explorer.ctx_open_default"),

@@ -1299,6 +1299,7 @@ explorer:
   back_to_project: プロジェクトへ戻る
   view_tree: ツリー表示
   view_columns: カラム表示（Finder 風）
+  view_columns_windows: カラム表示
   view_icons: アイコン表示
   ctx_open_here: ここをプロジェクトとして開く
   ctx_open_window: 新規ウィンドウで開く
@@ -1306,6 +1307,7 @@ explorer:
   ctx_open_default: 既定のアプリで開く
   ctx_open_web_tab: Web タブで開く（Design モード）
   ctx_reveal: Finder で表示
+  ctx_reveal_windows: エクスプローラーで表示
   ctx_new_file: 新規ファイル
   ctx_new_dir: 新規フォルダ
   drop_exists: 同じ名前の項目が移動先にあります
@@ -1582,6 +1584,7 @@ toast:
   reveal: Finder で表示 ›
   remote_devices: 端末を確認 ›
   remote_device_added: "スマホ連携に新しい端末（%{model}）が登録されました"
+  reveal_windows: エクスプローラーで表示 ›
 review:
   tab_title: 変更レビュー
   compare: 比較
