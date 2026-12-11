@@ -1082,7 +1082,12 @@ impl Workspace {
                 ExplorerView::Columns,
                 "view-columns",
                 "icons/columns-3.svg",
-                i18n::t!("explorer.view_columns"),
+                // Windows のエクスプローラーにカラム表示は無いので「Finder 風」と添えない。
+                i18n::t!(if cfg!(target_os = "windows") {
+                    "explorer.view_columns_windows"
+                } else {
+                    "explorer.view_columns"
+                }),
             ))
             .child(button(
                 ExplorerView::Icons,
@@ -1171,7 +1176,7 @@ impl Workspace {
                 }
                 let reveal_path = path.clone();
                 menu_box = menu_box.child(
-                    item("ctx-reveal", i18n::t!("explorer.ctx_reveal")).on_mouse_down(
+                    item("ctx-reveal", i18n::t!(project::REVEAL_LABEL_KEY)).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _window, cx| {
                             this.reveal_in_finder(&reveal_path, cx)
@@ -1329,7 +1334,7 @@ impl Workspace {
             );
             let reveal_path = path.clone();
             menu_box = menu_box.child(
-                item("ctx-reveal", i18n::t!("explorer.ctx_reveal")).on_mouse_down(
+                item("ctx-reveal", i18n::t!(project::REVEAL_LABEL_KEY)).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _window, cx| {
                         this.reveal_in_finder(&reveal_path, cx)

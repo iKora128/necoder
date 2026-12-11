@@ -9,11 +9,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 - **Terminal on the right**: Settings › Behavior & editor › "Terminal position" puts the terminal to the right of the editor (or of the conversation in AI full screen) instead of below it. Drag its left edge to change the width. The palette command "Terminal: Switch between bottom and right" flips it too.
 
+### Fixed
+
+- **Windows: "Reveal in Finder" and "Open with default app" did nothing**: in the file tree, on tabs and on links in the conversation, these called the macOS `open` command. On Windows they now use File Explorer, and the first one reads "Show in Explorer" (also on the notice after a download). The column view button no longer says "Finder-like" on Windows.
+
 ### 日本語
 
 ### 追加
 
 - **ターミナルを右に置ける**: 設定 › 動作とエディタ の「ターミナルの位置」で「右」を選ぶと、ターミナルがエディタ（AI 全画面なら会話）の右に並びます。幅は左端をドラッグして変えられます。パレットの「ターミナル: 下と右を切り替え」でも切り替えられます。
+
+### 修正
+
+- **Windows: 「Finder で表示」「既定のアプリで開く」が何もしない**: エクスプローラ・タブ・会話のリンクのどこから押しても、macOS の `open` を呼んでいました。Windows ではエクスプローラーを使い、前者は「エクスプローラーで表示」と出します（ダウンロード後の知らせも同じ）。カラム表示のボタンも Windows では「Finder 風」と添えません。
 
 ## [0.1.43] - 2026-12-06
 

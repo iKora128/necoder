@@ -4587,3 +4587,9 @@
 - やったこと: 設定 `terminal_position`（`bottom` 既定 / `right`）・設定画面のセグメント行・パレット「ターミナル: 下と右を切り替え」。`render_center` と `render_agent_full_center` の両方が `with_terminal_dock` を通る（右 = 中身の右に並べ、左縁ドラッグで `side_terminal_width`）。AI 全画面で右に出し入れ・幅変更したら `parent_width_changed` で composer を折り返し直す
 - 学び/罠: 窓が狭いと右のターミナル + Agent ドックで中身が 1 文字幅まで潰れた（隔離 offscreen の実画面で発見・テストでは出ない）。中身に `min_w(MIN_CENTER_WIDTH)`、ターミナルは shrink 可・`min_w(SIDE_TERMINAL_MIN)` にした。Metal ツールチェインの無い Mac でも `--features necoder/runtime-shaders`（check / test）・`screenshot,runtime-shaders`（撮影）なら GUI のクレートを作れる。ターミナルを開くテストは先に `ensure_active_test` を置かないと PTY の読み手のスレッドで「非決定的」panic
 - 次: 本人の目視（AI 全画面 + 右）
+
+## 2026-12-12 — Windows で「Finder で表示」が出る・押しても何も起きない
+- 発端: 本人「Windows なのに Finder で開くって書いてて、それがよくない気がする」。
+- やったこと: 「Finder で表示」「既定のアプリで開く」が `/usr/bin/open` 決め打ちで Windows では何も起きなかった。Windows は `explorer.exe`（`/select,"<パス>"` を `raw_arg` で渡す・終了コードは見ない・`/` 区切りは `\` に揃える）。文言はエクスプローラ・タブ・会話のリンクのメニュー（`project::REVEAL_LABEL_KEY`）とダウンロード後のトースト（`REVEAL_TOAST_KEY`）で「エクスプローラーで表示」、カラム表示のボタンは Windows で「Finder 風」を外す。
+- 経緯: 11-23 に手元でクラッシュ修正（#83・#84）と一緒に作っていたが、クラッシュ修正は別の実装で #86 として先に main に入った。手元の 11-23 の作業一式は `fix/windows-link-crash`（673ac46）に残し、main へはこの件だけを移した。
+- 残: 「エクスプローラーで表示」「既定のアプリで開く」は実機で押していない。「ゴミ箱に入れる」（`move_to_trash_local`）は `/usr/bin/trash` → `osascript` しか無く、Windows では失敗するはず（未確認・未着手）。

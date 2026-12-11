@@ -913,7 +913,7 @@ impl Workspace {
                                         .flex_none()
                                         .text_size(px(11.))
                                         .text_color(theme.fg2)
-                                        .child(SharedString::from(i18n::t!("toast.reveal"))),
+                                        .child(SharedString::from(i18n::t!(project::REVEAL_TOAST_KEY))),
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
