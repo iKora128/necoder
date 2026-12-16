@@ -12,6 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### Fixed
 
 - **Windows: "Reveal in Finder" and "Open with default app" did nothing**: in the file tree, on tabs and on links in the conversation, these called the macOS `open` command. On Windows they now use File Explorer, and the first one reads "Show in Explorer" (also on the notice after a download). The column view button no longer says "Finder-like" on Windows.
+- **Linux: the editor's find bar ignored input methods**: with an IME such as ibus-mozc turned on, nothing you typed reached the find and replace fields (Ctrl+F). They are now regular text fields, so composing, moving the caret and selecting work there too. The search runs when you commit the text, not while you are composing.
 
 ### 日本語
 
@@ -22,6 +23,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### 修正
 
 - **Windows: 「Finder で表示」「既定のアプリで開く」が何もしない**: エクスプローラ・タブ・会話のリンクのどこから押しても、macOS の `open` を呼んでいました。Windows ではエクスプローラーを使い、前者は「エクスプローラーで表示」と出します（ダウンロード後の知らせも同じ）。カラム表示のボタンも Windows では「Finder 風」と添えません。
+- **Linux: エディタの検索バーに IME で打てない**: ibus-mozc などの IME を有効にしていると、Ctrl+F の検索と置換の欄に何も入りませんでした。ふつうの入力欄に替えたので、変換に加えてカーソル移動や選択もできます。変換中は探さず、確定した時に探します。
 
 ## [0.1.43] - 2026-12-06
 
