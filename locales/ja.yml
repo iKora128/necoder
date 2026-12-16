@@ -699,7 +699,8 @@ worktree_delete:
   unknown_base: 統合先と比較できませんでした（未統合のコミットがあるかもしれません）
   branch_too: "ブランチ %{branch} も削除します"
   safe: 失うものはありません（同じブランチから作り直せます）
-  skip_next: "次回から確認しない（失うものがないときだけ省略します）"
+  skip_next: "次回から確認しない（失うものがないときだけ省略します・設定で戻せます）"
+  deleted_without_asking: "失うものがないので、確認せずに worktree を削除しました。設定の「worktree を削除する前に確認する」で確認を戻せます"
   cancel: キャンセル
   confirm: 削除する
 notify:
@@ -1162,6 +1163,8 @@ settings:
   pref_confirm_quit_sub: エージェントやターミナルが実行中の場合、終了前に確認します
   confirm_quit_running: "動作中のときだけ"
   confirm_quit_never: "オフ"
+  pref_confirm_worktree_delete: worktree を削除する前に確認する
+  pref_confirm_worktree_delete_sub: オフでも、未コミットの変更か統合されていないコミットがあるときは確認します
   pref_keep_awake: 作業中はスリープさせない
   keep_awake_working: 作業中の間
   keep_awake_off: "オフ"
