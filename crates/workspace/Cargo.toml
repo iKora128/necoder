@@ -49,6 +49,8 @@ silent = ["agent_panel/silent"]
 agent_panel = { workspace = true, features = ["silent"] }
 gpui = { workspace = true, features = ["test-support"] }
 terminal_view = { workspace = true, features = ["test-support"] }
+# 試験で SSH の host（project の外を断る daemon）を同じプロセスで使う（RemoteHost::connect_in_process）。
+host = { workspace = true, features = ["test-support"] }
 
 # Dock のアイコンの要対応バッジ（dock_badge.rs・O12）。GPUI に API が無いので AppKit を直接叩く。
 [target.'cfg(target_os = "macos")'.dependencies]

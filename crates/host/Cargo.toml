@@ -12,6 +12,10 @@ path = "src/host.rs"
 name = "necoder-remote-server"
 path = "src/bin/remote_server.rs"
 
+[features]
+# 試験だけ: 同じプロセスの daemon に実 protocol で繋ぐ remote host（`RemoteHost::connect_in_process`）。
+test-support = []
+
 [dependencies]
 child_process.workspace = true
 paths.workspace = true

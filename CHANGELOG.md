@@ -12,6 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### Fixed
 
 - **Windows: "Reveal in Finder" and "Open with default app" did nothing**: in the file tree, on tabs and on links in the conversation, these called the macOS `open` command. On Windows they now use File Explorer, and the first one reads "Show in Explorer" (also on the notice after a download). The column view button no longer says "Finder-like" on Windows.
+- **Remote SSH: creating and removing Task worktrees failed**: on an SSH project, "+ Task" and approved Captain proposals stopped with "path is outside remote project" right after the worktree was made next to the project, and removing a worktree from the rail or the cleanup view stopped with the same error. Both now work. Anything else outside the project is still refused.
 
 ### 日本語
 
@@ -22,6 +23,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 ### 修正
 
 - **Windows: 「Finder で表示」「既定のアプリで開く」が何もしない**: エクスプローラ・タブ・会話のリンクのどこから押しても、macOS の `open` を呼んでいました。Windows ではエクスプローラーを使い、前者は「エクスプローラーで表示」と出します（ダウンロード後の知らせも同じ）。カラム表示のボタンも Windows では「Finder 風」と添えません。
+- **Remote SSH: Task の worktree の作成と削除が失敗する**: SSH のプロジェクトで「＋ Task」や Captain の分解案の承認をすると、worktree をプロジェクトの隣に作った直後に「path is outside remote project」で止まっていました。レールや片付けの画面から worktree を消す時も同じ理由で失敗していました。どちらも通るようにしました。それ以外のプロジェクトの外のパスは、今までどおり断ります。
 
 ## [0.1.43] - 2026-12-06
 
