@@ -4593,3 +4593,10 @@
 - やったこと: 「Finder で表示」「既定のアプリで開く」が `/usr/bin/open` 決め打ちで Windows では何も起きなかった。Windows は `explorer.exe`（`/select,"<パス>"` を `raw_arg` で渡す・終了コードは見ない・`/` 区切りは `\` に揃える）。文言はエクスプローラ・タブ・会話のリンクのメニュー（`project::REVEAL_LABEL_KEY`）とダウンロード後のトースト（`REVEAL_TOAST_KEY`）で「エクスプローラーで表示」、カラム表示のボタンは Windows で「Finder 風」を外す。
 - 経緯: 11-23 に手元でクラッシュ修正（#83・#84）と一緒に作っていたが、クラッシュ修正は別の実装で #86 として先に main に入った。手元の 11-23 の作業一式は `fix/windows-link-crash`（673ac46）に残し、main へはこの件だけを移した。
 - 残: 「エクスプローラーで表示」「既定のアプリで開く」は実機で押していない。「ゴミ箱に入れる」（`move_to_trash_local`）は `/usr/bin/trash` → `osascript` しか無く、Windows では失敗するはず（未確認・未着手）。
+
+## 2026-12-16 — Linux + IME でエディタの ⌘F（Ctrl+F）バーに打てない
+- やったこと: 検索語・置換の欄を、バーの `on_key_down` で `key_char` を拾う手書き入力から `EditorView::plain` の 2 つの入力欄へ替えた（`overlays.rs` の `open_buffer_search_impl` / `on_buffer_search_input_changed`、`chrome.rs` の `render_buffer_search_bar`）。⏎ = `ComposerEvent::Submit`、⇧⏎ / ⌘⏎ / Tab / esc はバーの `capture_action` / `on_action`。変換中は探さず確定で探す
+- 変えていないこと: 選択が語の初期値になり続けて打つと後ろに付く・複数行の貼り付けで行をまたいで探す・esc で開いた位置へ戻る。`buffer_search_bar_keys_with_the_mac_keymap` は修正前のコードでも通る（⌘⏎ だけは Linux のホストでは Ctrl+Enter に読み替えて確認）
+- 検証: `buffer_search_bar_accepts_committed_ime_text`（窓の入力ハンドラへ確定文字を届ける・修正前は検索語が空のまま失敗）/ `buffer_search_bar_waits_for_the_ime_to_commit`（変換中 → 確定・両方の欄）。Linux の実画面で空の欄と両方の欄に語が入った状態を目視
+- 学び/罠: gpui の Wayland は IME の変換中・確定の文字を KeyDown ではなく `handle_ime` → フォーカス要素の入力ハンドラへ渡す。入力ハンドラの無い欄では黙って捨てられるので、1 行の入力欄を手書きで作らない。`EditorView` は作った時のテーマを持つため、開いたままテーマを替える経路（`apply_theme`）に足すのを忘れない
+- 次: 実機の ibus-mozc で打って確定するところと、mac の実機での ⌘F は未確認

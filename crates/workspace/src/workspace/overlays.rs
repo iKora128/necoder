@@ -700,6 +700,11 @@ impl Workspace {
         if let Some(picker) = &self.overlays.picker {
             picker.update(cx, |picker, cx| picker.set_theme(theme.clone(), cx));
         }
+        if let Some(state) = &self.buffer_search {
+            for input in [&state.query_input, &state.replace_input] {
+                input.update(cx, |input, cx| input.set_theme(theme.clone(), cx));
+            }
+        }
         // どこからでも呼べる端末（O24・C13）はプロジェクトに属さないので、ここで塗り直す。
         if let Some(floating) = &self.chrome.floating_terminal {
             let accent = theme.fg2;
@@ -1252,37 +1257,81 @@ impl Workspace {
                 .map(|selection| view.buffer().text_range(selection.range()))
                 .filter(|text| !text.contains('\n') && text.len() <= 200)
         };
-        match &mut self.buffer_search {
-            Some(state) => {
-                state.show_replace |= with_replace;
-                state.editing_replace = with_replace;
-                if let Some(seed) = seed {
-                    state.query = seed;
-                }
-            }
-            None => {
-                self.buffer_search = Some(BufferSearchState {
-                    query: seed.unwrap_or_default(),
-                    replace: String::new(),
-                    case_sensitive: false,
-                    is_regex: false,
-                    show_replace: with_replace,
-                    editing_replace: with_replace,
-                    matches: Vec::new(),
-                    truncated: false,
-                    current: 0,
-                    error: None,
-                    computed_for: None,
-                    saved_position: editor.read(cx).position_snapshot(),
-                    focus: cx.focus_handle(),
-                });
+        if self.buffer_search.is_none() {
+            let query_input = self.new_buffer_search_input(cx);
+            let replace_input = self.new_buffer_search_input(cx);
+            let subscriptions = vec![
+                cx.observe(&query_input, |this, _input, cx| {
+                    this.on_buffer_search_input_changed(cx)
+                }),
+                cx.observe(&replace_input, |this, _input, cx| {
+                    this.on_buffer_search_input_changed(cx)
+                }),
+                // ⏎（変換確定の ⏎ では出ない）= 検索語は次へ・置換は 1 件置換して次へ。
+                cx.subscribe(&query_input, |this, _input, event: &ComposerEvent, cx| {
+                    if *event == ComposerEvent::Submit {
+                        this.step_buffer_match(1, cx);
+                    }
+                }),
+                cx.subscribe(&replace_input, |this, _input, event: &ComposerEvent, cx| {
+                    if *event == ComposerEvent::Submit {
+                        this.replace_current_buffer_match(cx);
+                    }
+                }),
+                // 打つ先（枠の色・⏎ の意味）はフォーカスのある欄。
+                cx.on_focus(
+                    &query_input.read(cx).focus_handle(cx),
+                    window,
+                    |this, _window, cx| this.set_buffer_search_editing_replace(false, cx),
+                ),
+                cx.on_focus(
+                    &replace_input.read(cx).focus_handle(cx),
+                    window,
+                    |this, _window, cx| this.set_buffer_search_editing_replace(true, cx),
+                ),
+            ];
+            self.buffer_search = Some(BufferSearchState {
+                query: String::new(),
+                replace: String::new(),
+                case_sensitive: false,
+                is_regex: false,
+                show_replace: with_replace,
+                editing_replace: with_replace,
+                matches: Vec::new(),
+                truncated: false,
+                current: 0,
+                error: None,
+                computed_for: None,
+                saved_position: editor.read(cx).position_snapshot(),
+                query_input,
+                replace_input,
+                _subscriptions: subscriptions,
+            });
+        }
+        if let Some(state) = self.buffer_search.as_mut() {
+            state.show_replace |= with_replace;
+            state.editing_replace = with_replace;
+            if let Some(seed) = seed {
+                state
+                    .query_input
+                    .update(cx, |input, cx| input.set_plain_text(&seed, cx));
+                state.query = seed;
             }
         }
-        if let Some(state) = self.buffer_search.as_ref() {
-            window.focus(&state.focus.clone(), cx);
-        }
+        self.focus_buffer_search_field(window, cx);
         self.refresh_buffer_search(true, cx);
         cx.notify();
+    }
+
+    /// ⌘F バーの 1 行入力欄を作る（⏎ は改行せず `ComposerEvent::Submit` で親へ）。
+    fn new_buffer_search_input(&self, cx: &mut Context<Self>) -> Entity<EditorView> {
+        let theme = self.theme.clone();
+        let accent = self.accent();
+        cx.new(|cx| {
+            let mut input = EditorView::plain(theme, accent, true, cx);
+            input.set_typography(BUFFER_SEARCH_FONT_SIZE, 4, cx);
+            input
+        })
     }
 
     /// ⌘F バーを閉じる。`restore` = 開いた時の位置へ戻す（Esc）。×クリックは現在位置のまま閉じる。
@@ -1507,88 +1556,82 @@ impl Workspace {
         self.refresh_buffer_search(true, cx);
     }
 
-    /// ⌘F バーのキー入力（検索パネル・git パネルと同じ手書き入力の流儀）。
-    pub(crate) fn on_buffer_search_key_down(
+    /// ⌘F バーの入力欄が変わった（打鍵・貼り付け・取り消し・変換の確定）。変換中は探し直さずに
+    /// 確定を待つ。キャレットの点滅など中身が同じ通知は無視する。
+    pub(crate) fn on_buffer_search_input_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.buffer_search.as_mut() else {
+            return;
+        };
+        let committed_text = |input: &Entity<EditorView>, cx: &App| {
+            let input = input.read(cx);
+            (!input.has_marked_text()).then(|| input.plain_text())
+        };
+        if let Some(replace) = committed_text(&state.replace_input, cx) {
+            if replace != state.replace {
+                state.replace = replace;
+                cx.notify();
+            }
+        }
+        let Some(query) = committed_text(&state.query_input, cx) else {
+            return;
+        };
+        if query != state.query {
+            state.query = query;
+            self.refresh_buffer_search(true, cx);
+        }
+    }
+
+    /// ⌘F バーの打つ先の欄（置換行が出ていない時は検索語）。
+    fn active_buffer_search_input(&self) -> Option<&Entity<EditorView>> {
+        self.buffer_search.as_ref().map(|state| {
+            if state.editing_replace && state.show_replace {
+                &state.replace_input
+            } else {
+                &state.query_input
+            }
+        })
+    }
+
+    /// ⌘F バーの打つ先の欄で変換中（未確定の文字がある）か。
+    pub(crate) fn buffer_search_composing(&self, cx: &App) -> bool {
+        self.active_buffer_search_input()
+            .is_some_and(|input| input.read(cx).has_marked_text())
+    }
+
+    /// 打つ先（検索語 / 置換）を切り替える。
+    pub(crate) fn set_buffer_search_editing_replace(
         &mut self,
-        event: &KeyDownEvent,
+        editing_replace: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.buffer_search.as_mut() {
+            if state.editing_replace != editing_replace {
+                state.editing_replace = editing_replace;
+                cx.notify();
+            }
+        }
+    }
+
+    /// ⌘F バーの打つ先の欄へフォーカスを付ける。
+    pub(crate) fn focus_buffer_search_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.active_buffer_search_input() {
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+        }
+    }
+
+    /// Tab / ⇧Tab: 置換行が出ていれば打つ先の欄を入れ替える。
+    pub(crate) fn toggle_buffer_search_field(
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(state) = self.buffer_search.as_ref() else {
+        let Some(state) = self.buffer_search.as_mut() else {
             return;
         };
-        let show_replace = state.show_replace;
-        let editing_replace = state.editing_replace && show_replace;
-        let modifiers = event.keystroke.modifiers;
-        match event.keystroke.key.as_str() {
-            "escape" => self.close_buffer_search(true, window, cx),
-            // ⌘Enter（Windows / Linux は Ctrl+Enter）= 全置換（置換行が出ている時のみ）。
-            // `platform` だと Windows では Win キーになり、ラベルの Ctrl+Enter が効かない。
-            "enter" if modifiers.secondary() => {
-                if show_replace {
-                    self.replace_all_buffer_matches(cx);
-                }
-            }
-            "enter" if modifiers.shift => self.step_buffer_match(-1, cx),
-            "enter" => {
-                if editing_replace {
-                    self.replace_current_buffer_match(cx);
-                } else {
-                    self.step_buffer_match(1, cx);
-                }
-            }
-            "tab" if show_replace => {
-                if let Some(state) = self.buffer_search.as_mut() {
-                    state.editing_replace = !state.editing_replace;
-                }
-                cx.notify();
-            }
-            "backspace" => {
-                if let Some(state) = self.buffer_search.as_mut() {
-                    if editing_replace {
-                        state.replace.pop();
-                        cx.notify();
-                    } else {
-                        state.query.pop();
-                        self.refresh_buffer_search(true, cx);
-                    }
-                }
-            }
-            // ⌘V: クリップボードをアクティブフィールドへ貼り付け。
-            "v" if modifiers.platform => {
-                let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-                    return;
-                };
-                if let Some(state) = self.buffer_search.as_mut() {
-                    if editing_replace {
-                        state.replace.push_str(&text);
-                        cx.notify();
-                    } else {
-                        state.query.push_str(&text);
-                        self.refresh_buffer_search(true, cx);
-                    }
-                }
-            }
-            _ => {
-                if modifiers.platform || modifiers.control || modifiers.function {
-                    return;
-                }
-                let Some(text) = &event.keystroke.key_char else {
-                    return;
-                };
-                if text.is_empty() || text.chars().any(char::is_control) {
-                    return;
-                }
-                if let Some(state) = self.buffer_search.as_mut() {
-                    if editing_replace {
-                        state.replace.push_str(text);
-                        cx.notify();
-                    } else {
-                        state.query.push_str(text);
-                        self.refresh_buffer_search(true, cx);
-                    }
-                }
-            }
+        if state.show_replace {
+            state.editing_replace = !state.editing_replace;
+            self.focus_buffer_search_field(window, cx);
+            cx.notify();
         }
     }
 
