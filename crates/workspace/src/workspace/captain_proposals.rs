@@ -2704,6 +2704,94 @@ mod tests {
         std::fs::remove_dir_all(&scratch.base).ok();
     }
 
+    /// Remote SSH のプロジェクトでも、承認した行の worktree は手元と同じ `<project>-worktrees/<名前>` に切られて
+    /// Task が台帳とレールに載り、レールから worktree ごと消せる。SSH の host は開いた root の外を断るので、以前は
+    /// 作った worktree を開く所でも、本体の作業ツリーから消す所でも「path is outside remote project」になった。
+    ///
+    /// 委任文を渡す直前で止める: 担当の実プロセスを起こすと、別スレッドからの起床で試験が不安定になる。
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_remote_proposal_row_gets_a_worktree_that_the_rail_can_delete(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let Some(scratch) = scratch("remote") else {
+            return;
+        };
+        cx.update(|cx| settings::init(Some(scratch.settings.clone()), None, cx));
+        let remote = host::RemoteHost::connect_in_process(&scratch.repo).expect("繋がる");
+        let persistence = WindowPersistence {
+            storage: Some(scratch.storage.clone()),
+            window_id: Some("remote".to_string()),
+        };
+        let sources = vec![project::ProjectSource::new(remote, scratch.repo.clone())];
+        let (workspace, cx) = cx.add_window_view(|_window, cx| {
+            Workspace::new_sources(sources, Theme::dark(), Some(persistence), cx)
+        });
+        settle(cx);
+        let stop_watching = |cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                for session in &mut workspace.project_sessions.sessions {
+                    session._watch = None;
+                    session._watch_pump = None;
+                }
+            });
+        };
+        stop_watching(cx);
+        let proposal_id = propose(&workspace, cx, &scratch, &["Rope buffer"]);
+        approve_crashing_at(
+            &workspace,
+            cx,
+            &proposal_id,
+            Some((0, RowCheckpoint::Recorded(ProposalRowStep::Send))),
+        );
+        stop_watching(cx);
+
+        let row = scratch
+            .storage
+            .load_proposal_row(&proposal_id, 0)
+            .expect("読める")
+            .expect("行がある");
+        assert_eq!(
+            (row.status, row.step),
+            (ProposalRowStatus::Creating, ProposalRowStep::Send),
+            "委任文の手前まで進む: {:?}",
+            row.reason
+        );
+        let worktree = scratch.base.join("repo-worktrees").join("rope-buffer");
+        assert_eq!(row.target.as_deref(), Some(worktree.as_path()));
+        assert!(
+            worktree.join("calc.py").is_file(),
+            "隣の置き場に worktree がある"
+        );
+        assert_eq!(
+            task_branches(&scratch.repo),
+            vec!["task/rope-buffer".to_string()]
+        );
+        let task_id = row.task_id.clone().expect("Task の id");
+        assert_eq!(ledger_counts(&scratch.storage, &task_id), (1, 1));
+        let index = workspace.update(cx, |workspace, _| {
+            let index = workspace.slot_for_task_id(&task_id).expect("レールに載る");
+            let slot = &workspace.project_sessions.projects[index];
+            assert_eq!(slot.worktree.root(), worktree);
+            assert!(slot.worktree.is_remote(), "SSH の host のまま開く");
+            index
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.delete_slot_worktree_impl(index, true, window, cx);
+        });
+        settle(cx);
+        assert!(!worktree.exists(), "worktree が消える");
+        assert!(task_branches(&scratch.repo).is_empty(), "ブランチも消える");
+        workspace.update(cx, |workspace, _| {
+            assert!(
+                workspace.slot_for_task_id(&task_id).is_none(),
+                "レールからも外れる"
+            );
+        });
+        std::fs::remove_dir_all(&scratch.base).ok();
+    }
+
     /// R09（3 行中 1 行だけ失敗・途中で終了）: 1 行目は作れ、2 行目は worktree で失敗し、3 行目は worktree を
     /// 作った直後に落ちる → 再起動すると 2 行目は「作れませんでした + やり直す」、3 行目は「中断 + 再開」で出て、
     /// 1 行目は出ない → 直してやり直す・再開すると、どちらも作れ、1 行目は作り直さない（ブランチ・worktree・⚑

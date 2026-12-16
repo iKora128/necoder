@@ -4593,3 +4593,14 @@
 - やったこと: 「Finder で表示」「既定のアプリで開く」が `/usr/bin/open` 決め打ちで Windows では何も起きなかった。Windows は `explorer.exe`（`/select,"<パス>"` を `raw_arg` で渡す・終了コードは見ない・`/` 区切りは `\` に揃える）。文言はエクスプローラ・タブ・会話のリンクのメニュー（`project::REVEAL_LABEL_KEY`）とダウンロード後のトースト（`REVEAL_TOAST_KEY`）で「エクスプローラーで表示」、カラム表示のボタンは Windows で「Finder 風」を外す。
 - 経緯: 11-23 に手元でクラッシュ修正（#83・#84）と一緒に作っていたが、クラッシュ修正は別の実装で #86 として先に main に入った。手元の 11-23 の作業一式は `fix/windows-link-crash`（673ac46）に残し、main へはこの件だけを移した。
 - 残: 「エクスプローラーで表示」「既定のアプリで開く」は実機で押していない。「ゴミ箱に入れる」（`move_to_trash_local`）は `/usr/bin/trash` → `osascript` しか無く、Windows では失敗するはず（未確認・未着手）。
+
+## 2026-12-16 — Remote SSH で Task の worktree の作成と削除が「path is outside remote project」で失敗する
+- 症状: SSH のプロジェクトで分解案の行を承認する・＋ Task を押すと、worktree とブランチは接続先にできるのに「path is outside remote project: …-worktrees/<名前>: prefix not found」で止まる。worktree を開いたスロットをレールから消す・片付けで消す時も同じ文言で失敗する。
+- 原因: worktree は手元と同じく project root の**隣**（`<root>-worktrees/<名前>`）に置くが、`RemoteHost::relative_to` も daemon も開いた root の中しか通さない。作成は、作った worktree を統合先の host で開く所（`Worktree::with_host` → `canonicalize`）で落ちた。削除は逆向きで、worktree の host（root = その worktree）のまま本体の作業ツリーを cwd にして `git worktree remove` / `git branch -D` を叩いていた。
+- 直し:
+  - 作成: `RemoteHost::worktree_host` が、`task_worktree_dir(root)` の直下の worktree の中のパスだけを、worktree ごとに開く子の project へ送る（作るだけでは通信せず、最初の request が `OpenProject`）。`Worktree::with_host` / `trusted` は `Host::worktree_scoped` で子の host に持ち替える（監視・端末・プロセスが統合先ではなく worktree に向く）。置き場の場所の計算は host に移し、`project::task_worktree_dir` もそれを呼ぶ。
+  - 削除: `project::remove_worktree_from_main_on` が、本体の root を `Host::host_for_project` で開いた host に持ち替えて git を叩く。レール（`delete_slot_worktree_impl`）と片付け（`delete_if_nothing_to_lose`）の両方がこれを通る。
+  - 断る範囲は緩めていない: 置き場そのもの・`..` で抜ける書き方・隣の別フォルダ（`<root>-worktrees-old` のような前方一致も）・外を指すリンクは断る。子は、daemon が開いた root が頼んだ場所と違えば断る（`pinned`）。protocol と daemon は変えていない（接続先の配備し直しは要らない）。
+- 検証: 同じプロセスの daemon に実 protocol で繋ぐ `RemoteHost::connect_in_process`（feature `test-support`）を足し、承認 → worktree を作る → レールから消す、片付け、root の外を断る、を試験にした。直す前のコードで失敗し、直した後に通る。
+- 学び/罠: `LocalHost` はパスの範囲を見ないので、SSH でだけ起きるこの種の不具合は手元の試験では見えない。
+- 残: 実際の SSH 接続先と、Windows クライアントからは未確認。

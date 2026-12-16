@@ -1206,20 +1206,19 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    // メイン作業ツリー（一覧の先頭 = 対象以外）の dir から remove を叩く。
-                    let main = project::git_worktrees_on(host.as_ref(), &target)
-                        .into_iter()
-                        .map(|worktree| worktree.path)
-                        .find(|path| *path != target)
-                        .ok_or_else(|| {
+                    // メイン作業ツリー（一覧の先頭 = 対象以外）の dir から、その root の host で remove を叩く
+                    // （SSH の Task worktree の host は root = 対象なので、本体の dir は root の外で断られる）。
+                    let main =
+                        project::main_worktree_of_on(host.as_ref(), &target).ok_or_else(|| {
                             anyhow::anyhow!(i18n::t!("explorer.main_worktree_undeletable"))
                         })?;
-                    project::remove_worktree_on(host.as_ref(), &main, &target, true)?;
-                    if also_branch {
-                        if let Some(branch) = branch.as_deref() {
-                            project::delete_branch_on(host.as_ref(), &main, branch, true)?;
-                        }
-                    }
+                    let doomed_branch = branch.as_deref().filter(|_| also_branch);
+                    project::remove_worktree_from_main_on(
+                        host.as_ref(),
+                        &main,
+                        &target,
+                        doomed_branch,
+                    )?;
                     Ok::<(Option<String>, bool), anyhow::Error>((branch, also_branch))
                 })
                 .await;
