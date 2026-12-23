@@ -4609,3 +4609,14 @@
 - 検証: `buffer_search_bar_accepts_committed_ime_text`（窓の入力ハンドラへ確定文字を届ける・修正前は検索語が空のまま失敗）/ `buffer_search_bar_waits_for_the_ime_to_commit`（変換中 → 確定・両方の欄）。Linux の実画面で空の欄と両方の欄に語が入った状態を目視
 - 学び/罠: gpui の Wayland は IME の変換中・確定の文字を KeyDown ではなく `handle_ime` → フォーカス要素の入力ハンドラへ渡す。入力ハンドラの無い欄では黙って捨てられるので、1 行の入力欄を手書きで作らない。`EditorView` は作った時のテーマを持つため、開いたままテーマを替える経路（`apply_theme`）に足すのを忘れない
 - 次: 実機の ibus-mozc で打って確定するところと、mac の実機での ⌘F は未確認
+
+## 2026-12-16 — Remote SSH で Task の worktree の作成と削除が「path is outside remote project」で失敗する
+- 症状: SSH のプロジェクトで分解案の行を承認する・＋ Task を押すと、worktree とブランチは接続先にできるのに「path is outside remote project: …-worktrees/<名前>: prefix not found」で止まる。worktree を開いたスロットをレールから消す・片付けで消す時も同じ文言で失敗する。
+- 原因: worktree は手元と同じく project root の**隣**（`<root>-worktrees/<名前>`）に置くが、`RemoteHost::relative_to` も daemon も開いた root の中しか通さない。作成は、作った worktree を統合先の host で開く所（`Worktree::with_host` → `canonicalize`）で落ちた。削除は逆向きで、worktree の host（root = その worktree）のまま本体の作業ツリーを cwd にして `git worktree remove` / `git branch -D` を叩いていた。
+- 直し:
+  - 作成: `RemoteHost::worktree_host` が、`task_worktree_dir(root)` の直下の worktree の中のパスだけを、worktree ごとに開く子の project へ送る（作るだけでは通信せず、最初の request が `OpenProject`）。`Worktree::with_host` / `trusted` は `Host::worktree_scoped` で子の host に持ち替える（監視・端末・プロセスが統合先ではなく worktree に向く）。置き場の場所の計算は host に移し、`project::task_worktree_dir` もそれを呼ぶ。
+  - 削除: `project::remove_worktree_from_main_on` が、本体の root を `Host::host_for_project` で開いた host に持ち替えて git を叩く。レール（`delete_slot_worktree_impl`）と片付け（`delete_if_nothing_to_lose`）の両方がこれを通る。
+  - 断る範囲は緩めていない: 置き場そのもの・`..` で抜ける書き方・隣の別フォルダ（`<root>-worktrees-old` のような前方一致も）・外を指すリンクは断る。子は、daemon が開いた root が頼んだ場所と違えば断る（`pinned`）。protocol と daemon は変えていない（接続先の配備し直しは要らない）。
+- 検証: 同じプロセスの daemon に実 protocol で繋ぐ `RemoteHost::connect_in_process`（feature `test-support`）を足し、承認 → worktree を作る → レールから消す、片付け、root の外を断る、を試験にした。直す前のコードで失敗し、直した後に通る。
+- 学び/罠: `LocalHost` はパスの範囲を見ないので、SSH でだけ起きるこの種の不具合は手元の試験では見えない。
+- 残: 実際の SSH 接続先と、Windows クライアントからは未確認。

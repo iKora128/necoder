@@ -711,6 +711,12 @@ pub trait Host: Send + Sync {
     }
     /// 同じ接続先で別 project root を開く。worktree の別窓表示に使う。
     fn host_for_project(&self, path: &Path) -> Result<Arc<dyn Host>>;
+    /// `root` がこの host の扱う Task worktree（project root の隣の置き場の直下・[`task_worktree_dir`]）の
+    /// root なら、その worktree に向けた host を返す（通信しない）。SSH の host だけが `Some` を返し、
+    /// `project::Worktree` は Task worktree をこの host で開く（監視・端末・プロセスがその worktree に向く）。
+    fn worktree_scoped(&self, _root: &Path) -> Option<Arc<dyn Host>> {
+        None
+    }
     fn canonicalize(&self, path: &Path) -> Result<PathBuf>;
     fn metadata(&self, path: &Path) -> Result<HostMetadata>;
     fn read_dir(&self, path: &Path) -> Result<Vec<HostEntry>>;
@@ -4470,6 +4476,11 @@ pub struct RemoteHost {
     connector: Option<Arc<ssh_link::SshConnector>>,
     /// ポートの転送（手元の待ち受け）。同じ接続の別 root とも共有する。
     forwards: Arc<PortForwards>,
+    /// 統合先の隣の Task worktree（`<root>-worktrees/<名前>`）を開いた子（[`Self::worktree_host`]）。
+    /// 場所ごとに 1 つ・作るだけでは通信しない（最初の request が開く）。
+    worktree_hosts: Mutex<HashMap<PathBuf, Arc<RemoteHost>>>,
+    /// 子（Task worktree）: daemon が開いた root が頼んだ場所と違えば断る（置き場のリンクで外へ出さない）。
+    pinned: bool,
 }
 
 impl RemoteHost {
@@ -4531,6 +4542,8 @@ impl RemoteHost {
             ssh_project: Some(project.clone()),
             connector: Some(connector),
             forwards: Arc::default(),
+            worktree_hosts: Mutex::default(),
+            pinned: false,
         }))
     }
 
@@ -4567,6 +4580,39 @@ impl RemoteHost {
         )
     }
 
+    /// 試験用（`test-support`）: 同じプロセスの中に daemon を立て、実 protocol（loopback TCP）で `root` を開く。
+    /// 他の crate の試験が SSH 無しで「接続先の制限」（project の外を断る）込みの host を使うための口。
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn connect_in_process(root: &Path) -> Result<Arc<Self>> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let client_stream = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let (server_stream, _) = listener.accept()?;
+        client_stream.set_nodelay(true)?;
+        server_stream.set_nodelay(true)?;
+        thread::Builder::new()
+            .name("necoder-test-daemon".to_string())
+            .spawn(move || {
+                if let Ok(reader) = server_stream.try_clone() {
+                    if let Err(error) = serve_stream(reader, server_stream) {
+                        eprintln!("test daemon: {error:#}");
+                    }
+                }
+            })?;
+        let reader = Box::new(client_stream.try_clone()?);
+        let event_sink = Arc::new(EventSink::with_authority("test".to_string()));
+        let client = RpcClient::new(reader, Box::new(client_stream), None, event_sink.clone());
+        Self::connect_client(
+            client,
+            "test".to_string(),
+            "Test Remote".to_string(),
+            root,
+            None,
+            None,
+            event_sink,
+        )
+    }
+
     /// テスト用: 任意の connector（byte stream の対を返す）で繋ぎ直せる host。
     #[cfg(test)]
     fn connect_with(
@@ -4595,6 +4641,8 @@ impl RemoteHost {
             ssh_project: None,
             connector: None,
             forwards: Arc::default(),
+            worktree_hosts: Mutex::default(),
+            pinned: false,
         }))
     }
 
@@ -4645,6 +4693,8 @@ impl RemoteHost {
             ssh_project,
             connector,
             forwards: Arc::default(),
+            worktree_hosts: Mutex::default(),
+            pinned: false,
         }))
     }
 
@@ -4685,6 +4735,58 @@ impl RemoteHost {
         relative_to(&self.root, path)
     }
 
+    /// `path` が統合先の隣の Task worktree（`<root>-worktrees/<名前>/…`・[`task_worktree_dir`]）の中なら、
+    /// その worktree を開いた子の host を返す。root の中なら `None`（自分で扱う）、どちらでもなければ
+    /// 「path is outside remote project」で断る。
+    ///
+    /// Task の worktree は手元と同じく project root の**外**（隣）に置くが、daemon は開いた project の外の
+    /// パスを断る（安全の要）。そこで worktree ごとに別の project として開き、その中のファイル操作・
+    /// コマンド・端末・プロセスはその project に送る。許すのは置き場の直下の 1 段（worktree の root）とその中
+    /// だけで、置き場そのもの・`..` で抜ける書き方・他の場所は今までどおり断る。子は作るだけでは通信せず
+    /// （UI スレッドから呼ぶ `spawn_process` / `terminal_launch` も止めない）、最初の request で開く。
+    fn worktree_host(&self, path: &Path) -> Result<Option<Arc<RemoteHost>>> {
+        if path == self.root || path.starts_with(&self.root) {
+            return Ok(None);
+        }
+        let outside = || anyhow!("path is outside remote project: {}", path.display());
+        let container = task_worktree_dir(&self.root).ok_or_else(outside)?;
+        let rest = path.strip_prefix(&container).map_err(|_| outside())?;
+        let mut components = rest.components();
+        let Some(Component::Normal(name)) = components.next() else {
+            return Err(outside());
+        };
+        if !components.all(|component| matches!(component, Component::Normal(_))) {
+            return Err(outside());
+        }
+        let worktree_root = remote_join(&container, Path::new(name));
+        let mut hosts = self
+            .worktree_hosts
+            .lock()
+            .map_err(|_| anyhow!("worktree host lock poisoned"))?;
+        let host = hosts
+            .entry(worktree_root.clone())
+            .or_insert_with(|| Arc::new(self.worktree_child(worktree_root)))
+            .clone();
+        Ok(Some(host))
+    }
+
+    /// Task worktree を指す子（まだ開いていない・project id 0 = 最初の request が `OpenProject` する）。
+    fn worktree_child(&self, root: PathBuf) -> Self {
+        Self {
+            id: self.id.clone(),
+            display_name: self.display_name.clone(),
+            root,
+            project_id: Arc::new(AtomicU64::new(0)),
+            client: self.client.clone(),
+            watch_control: self.watch_control.clone(),
+            ssh_project: self.ssh_project.clone(),
+            connector: self.connector.clone(),
+            forwards: self.forwards.clone(),
+            worktree_hosts: Mutex::default(),
+            pinned: true,
+        }
+    }
+
     fn absolute(&self, relative: PathBuf) -> PathBuf {
         remote_join(&self.root, &relative)
     }
@@ -4709,6 +4811,8 @@ impl RemoteHost {
             ssh_project: self.ssh_project.clone(),
             connector: self.connector.clone(),
             forwards: self.forwards.clone(),
+            worktree_hosts: Mutex::default(),
+            pinned: false,
         }))
     }
 
@@ -4721,7 +4825,10 @@ impl RemoteHost {
         scoped_request(
             &self.client,
             &self.project_id,
-            &self.root,
+            ProjectRoot {
+                path: &self.root,
+                pinned: self.pinned,
+            },
             request,
             body,
             retry_safe,
@@ -4821,6 +4928,9 @@ impl RemoteHost {
     /// `retry_safe` = 再接続後に同じ request を再送してよいか（冪等な探索だけ true）。
     /// 非冪等（書き込みや副作用のある script）は「結果不明」のまま失敗として返す。
     fn run_command_with(&self, spec: &CommandSpec, retry_safe: bool) -> Result<CommandOutput> {
+        if let Some(worktree) = self.worktree_host(&spec.cwd)? {
+            return worktree.run_command_with(spec, retry_safe);
+        }
         let mut spec = spec.clone();
         spec.cwd = self.relative(&spec.cwd)?;
         let (response, body) = self.scoped_request(
@@ -4849,6 +4959,15 @@ impl RemoteHost {
             _ => bail!("invalid command response"),
         }
     }
+}
+
+/// Task の worktree を置く親フォルダ `<repo の親>/<repo 名>-worktrees`（FLEET-V2 §4.1・§6.1）。
+/// SSH の host はこの直下の worktree だけを project root の外でも扱う（[`RemoteHost`] の `worktree_host`）。
+/// `project::task_worktree_dir` もこれを呼ぶ（作る場所と扱える場所を 1 か所で決める）。
+pub fn task_worktree_dir(root: &Path) -> Option<PathBuf> {
+    let parent = root.parent()?;
+    let repo = root.file_name()?.to_string_lossy();
+    Some(parent.join(format!("{repo}-worktrees")))
 }
 
 fn relative_to(root: &Path, path: &Path) -> Result<PathBuf> {
@@ -4901,12 +5020,20 @@ fn to_remote_path(path: &Path) -> PathBuf {
     }
 }
 
+/// request を送る先の project root。`pinned`（Task worktree の子）は、開き直した daemon の root が
+/// `path` と違えば断る（worktree の場所がリンクで置き場の外を指していたら触らない）。
+#[derive(Clone, Copy)]
+struct ProjectRoot<'a> {
+    path: &'a Path,
+    pinned: bool,
+}
+
 /// project を指す request を送る。daemon が作り直されて project の番号を知らなければ、開き直して
 /// 1 回だけ送り直す（最初の request は拒否済みなので重複しない）。
 fn scoped_request(
     client: &ReconnectingClient,
     project_id: &AtomicU64,
-    root: &Path,
+    root: ProjectRoot<'_>,
     request: impl Fn(u64) -> Request,
     body: Vec<u8>,
     retry_safe: bool,
@@ -4927,13 +5054,24 @@ fn scoped_request(
         {
             let (opened, _) = client.request(
                 &Request::OpenProject {
-                    path: root.to_path_buf(),
+                    path: to_remote_path(root.path),
                 },
                 Vec::new(),
             )?;
-            let Response::ProjectOpened { project_id: id, .. } = opened else {
+            let Response::ProjectOpened {
+                project_id: id,
+                root: opened_root,
+            } = opened
+            else {
                 bail!("remote server returned invalid reopen-project response");
             };
+            if root.pinned && to_remote_path(&opened_root) != to_remote_path(root.path) {
+                bail!(
+                    "path is outside remote project: {} は {} を指しています",
+                    root.path.display(),
+                    opened_root.display()
+                );
+            }
             project_id.store(id, Ordering::Release);
             send(id, body)
         }
@@ -4945,7 +5083,7 @@ fn scoped_request(
 fn open_remote_terminal(
     client: &Arc<ReconnectingClient>,
     project_id: &AtomicU64,
-    root: &Path,
+    root: ProjectRoot<'_>,
     cwd: &Path,
     size: PtySize,
 ) -> Result<HostPty> {
@@ -5195,7 +5333,15 @@ impl Host for RemoteHost {
         self.open_project(path).map(|host| host as Arc<dyn Host>)
     }
 
+    fn worktree_scoped(&self, root: &Path) -> Option<Arc<dyn Host>> {
+        let worktree = self.worktree_host(root).ok().flatten()?;
+        (worktree.root == root).then(|| worktree as Arc<dyn Host>)
+    }
+
     fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(worktree) = self.worktree_host(path)? {
+            return worktree.canonicalize(path);
+        }
         let path = self.relative(path)?;
         let (response, _) = self.scoped_request(
             move |project_id| Request::Canonicalize {
@@ -5212,6 +5358,9 @@ impl Host for RemoteHost {
     }
 
     fn metadata(&self, path: &Path) -> Result<HostMetadata> {
+        if let Some(worktree) = self.worktree_host(path)? {
+            return worktree.metadata(path);
+        }
         let path = self.relative(path)?;
         let (response, _) = self.scoped_request(
             move |project_id| Request::Metadata {
@@ -5228,6 +5377,9 @@ impl Host for RemoteHost {
     }
 
     fn read_dir(&self, path: &Path) -> Result<Vec<HostEntry>> {
+        if let Some(worktree) = self.worktree_host(path)? {
+            return worktree.read_dir(path);
+        }
         let path = self.relative(path)?;
         let (response, _) = self.scoped_request(
             move |project_id| Request::ReadDir {
@@ -5249,6 +5401,9 @@ impl Host for RemoteHost {
     }
 
     fn read_file(&self, path: &Path) -> Result<FileContent> {
+        if let Some(worktree) = self.worktree_host(path)? {
+            return worktree.read_file(path);
+        }
         let path = self.relative(path)?;
         let (response, body) = self.scoped_request(
             move |project_id| Request::ReadFile {
@@ -5273,6 +5428,9 @@ impl Host for RemoteHost {
         bytes: &[u8],
         condition: WriteCondition,
     ) -> Result<FileRevision> {
+        if let Some(worktree) = self.worktree_host(path)? {
+            return worktree.write_file(path, bytes, condition);
+        }
         let path = self.relative(path)?;
         let (response, _) = self.scoped_request(
             move |project_id| Request::WriteFile {
@@ -5290,6 +5448,9 @@ impl Host for RemoteHost {
     }
 
     fn list_files(&self, root: &Path, limit: usize) -> Result<Vec<PathBuf>> {
+        if let Some(worktree) = self.worktree_host(root)? {
+            return worktree.list_files(root, limit);
+        }
         let root = self.relative(root)?;
         let (response, _) = self.scoped_request(
             move |project_id| Request::ListFiles {
@@ -5314,6 +5475,9 @@ impl Host for RemoteHost {
         spec: &TextSearchSpec,
         file_limit: usize,
     ) -> Result<Vec<TextSearchHit>> {
+        if let Some(worktree) = self.worktree_host(root)? {
+            return worktree.search_project(root, spec, file_limit);
+        }
         let root = self.relative(root)?;
         let spec = spec.clone();
         let (response, _) = self.scoped_request(
@@ -5371,6 +5535,9 @@ impl Host for RemoteHost {
                 bail!("不正な environment key: {key}");
             }
         }
+        if let Some(worktree) = self.worktree_host(&spec.cwd)? {
+            return worktree.spawn_process(spec);
+        }
         let mut spec = spec.clone();
         spec.cwd = self.relative(&spec.cwd)?;
         let stream = self
@@ -5382,6 +5549,7 @@ impl Host for RemoteHost {
         let client = self.client.clone();
         let project_id = self.project_id.clone();
         let root = self.root.clone();
+        let pinned = self.pinned;
         let opening = stream.clone();
         let program = spec.program.clone();
         thread::Builder::new()
@@ -5390,7 +5558,10 @@ impl Host for RemoteHost {
                 let opened = scoped_request(
                     &client,
                     &project_id,
-                    &root,
+                    ProjectRoot {
+                        path: &root,
+                        pinned,
+                    },
                     |project_id| Request::Spawn {
                         project_id,
                         stream_id,
@@ -5424,14 +5595,22 @@ impl Host for RemoteHost {
     /// 接続先の daemon が PTY を持つ端末。開くのは `TerminalView` が背景で行う
     /// （ここはネットワークに触らない＝UI スレッドから呼んでよい）。
     fn terminal_launch(&self, cwd: &Path) -> Result<Option<TerminalLaunch>> {
+        if let Some(worktree) = self.worktree_host(cwd)? {
+            return worktree.terminal_launch(cwd);
+        }
         let relative = self.relative(cwd)?;
         let client = self.client.clone();
         let project_id = self.project_id.clone();
         let root = self.root.clone();
+        let pinned = self.pinned;
         let key = format!("{}#{}", self.id, cwd.display());
         Ok(Some(TerminalLaunch::Remote(RemoteTerminal {
             opener: Arc::new(move |size| {
-                open_remote_terminal(&client, &project_id, &root, &relative, size)
+                let root = ProjectRoot {
+                    path: &root,
+                    pinned,
+                };
+                open_remote_terminal(&client, &project_id, root, &relative, size)
             }),
             label: self.display_name.clone(),
             key,
@@ -6644,6 +6823,115 @@ Host gpu
         drop(remote);
         server.join().unwrap();
         let _removed = std::fs::remove_dir_all(scratch_root);
+    }
+
+    /// SSH の host は project root と、その隣の Task worktree の置き場（`<root>-worktrees/<名前>`）の中だけを
+    /// 扱う。worktree の中は読み書き・コマンド・プロセス・端末が通り、それ以外（root の隣の別フォルダ・
+    /// 置き場そのもの・`..` で抜ける書き方・置き場の外を指すリンク）は今までどおり断る。
+    #[cfg(unix)]
+    #[test]
+    fn remote_host_reaches_task_worktrees_next_to_the_root_and_nothing_else() {
+        let base = paths::canonicalize(&scratch("worktrees")).unwrap();
+        let repository = base.join("app");
+        let container = base.join("app-worktrees");
+        let worktree = container.join("task-one");
+        std::fs::create_dir_all(&repository).unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("src/lib.rs"), "one\n").unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        std::fs::write(base.join("other/secret"), "secret\n").unwrap();
+        std::fs::create_dir_all(base.join("app-worktrees-old/task-one")).unwrap();
+        std::os::unix::fs::symlink(base.join("other"), container.join("escape")).unwrap();
+
+        let remote = RemoteHost::connect_in_process(&repository).unwrap();
+        assert_eq!(remote.root(), repository);
+
+        // worktree の中: 読む・書く・一覧・正規化・コマンド・プロセス・端末。
+        let file = worktree.join("src/lib.rs");
+        let content = remote.read_file(&file).unwrap();
+        assert_eq!(content.bytes, b"one\n");
+        remote
+            .write_file(&file, b"two\n", WriteCondition::Matches(content.revision))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+        remote
+            .write_file(
+                &worktree.join("new.txt"),
+                b"new\n",
+                WriteCondition::NotExists,
+            )
+            .unwrap();
+        assert!(remote.metadata(&worktree).unwrap().is_dir);
+        assert_eq!(remote.canonicalize(&worktree).unwrap(), worktree);
+        let entries = remote.read_dir(&worktree.join("src")).unwrap();
+        assert_eq!(entries[0].path, file);
+        let mut files = remote.list_files(&worktree, 10).unwrap();
+        files.sort();
+        assert_eq!(files, vec![worktree.join("new.txt"), file.clone()]);
+        let output = remote
+            .run_command(&CommandSpec::new("pwd", &worktree))
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            worktree.display().to_string()
+        );
+        let mut process = remote
+            .spawn_process(&CommandSpec::new("sh", worktree.join("src")).args(["-c", "pwd"]))
+            .unwrap();
+        let mut printed = String::new();
+        process
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut printed)
+            .unwrap();
+        assert_eq!(printed.trim(), worktree.join("src").display().to_string());
+        assert!(remote.terminal_launch(&worktree).unwrap().is_some());
+        // worktree の root を開く時は、その worktree に向けた host に持ち替えられる（通信しない）。
+        let scoped = remote
+            .worktree_scoped(&worktree)
+            .expect("Task worktree の host");
+        assert_eq!(scoped.canonicalize(&worktree).unwrap(), worktree);
+        assert!(remote.worktree_scoped(&worktree.join("src")).is_none());
+        assert!(remote.worktree_scoped(&repository).is_none());
+        assert!(remote.worktree_scoped(&base.join("other")).is_none());
+
+        // まだ無い worktree は「無い」（作る前の確かめ）。作った後は同じ host で届く。
+        let later = container.join("task-two");
+        assert!(remote.metadata(&later).is_err());
+        std::fs::create_dir_all(&later).unwrap();
+        assert!(remote.metadata(&later).unwrap().is_dir);
+
+        // 断る: root の隣の別フォルダ・置き場そのもの・`..` で抜ける・置き場の外を指すリンク。
+        let outside = |result: Result<HostMetadata>| {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("path is outside remote project"), "{error}");
+        };
+        outside(remote.metadata(&base.join("other/secret")));
+        outside(remote.metadata(&container));
+        // 置き場と名前が前方一致するだけの隣のフォルダも、置き場ではない。
+        outside(remote.metadata(&base.join("app-worktrees-old/task-one")));
+        outside(remote.metadata(&worktree.join("../../other/secret")));
+        outside(remote.metadata(&container.join("escape/secret")));
+        assert!(remote.read_file(&base.join("other/secret")).is_err());
+        assert!(remote
+            .write_file(&base.join("other/new"), b"x", WriteCondition::NotExists)
+            .is_err());
+        assert!(remote
+            .run_command(&CommandSpec::new("pwd", base.join("other")))
+            .is_err());
+        assert!(remote.terminal_launch(&base.join("other")).is_err());
+        assert!(!base.join("other/new").exists());
+        // worktree の中でも、リンクで外へ出るパスは daemon が断る（root の中と同じ）。
+        std::os::unix::fs::symlink(base.join("other"), worktree.join("link")).unwrap();
+        assert!(remote.read_file(&worktree.join("link/secret")).is_err());
+
+        let (shutdown, _) = remote
+            .client
+            .request(&Request::Shutdown, Vec::new())
+            .unwrap();
+        assert!(matches!(shutdown, Response::Ack));
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// byte stream の対（loopback TCP）で実 protocol を喋る connector。ssh 無しで [`ReconnectingClient`] の
