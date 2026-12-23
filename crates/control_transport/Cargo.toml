@@ -1,0 +1,16 @@
+[package]
+name = "control_transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/control_transport.rs"
+
+# std だけ（Windows でだけ Win32 の名前付きパイプを引く）。GUI（workspace）とスマホ連携のホスト
+# （remote_control）が同じ口を使うため、GPUI を知らない最下層に置く。
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

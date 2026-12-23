@@ -3780,6 +3780,16 @@ impl SettingsView {
                 false,
                 cx,
             ))
+            // worktree 削除の確認。値は settings.json の `confirm_worktree_delete`。
+            // 削除ダイアログの「次回から確認しない」で切った値をここで戻せる。
+            .child(self.toggle_row(
+                "confirm_worktree_delete",
+                9,
+                i18n::t!("settings.pref_confirm_worktree_delete"),
+                Some(i18n::t!("settings.pref_confirm_worktree_delete_sub")),
+                settings.confirm_worktree_delete,
+                cx,
+            ))
             // エージェントの作業中はスリープさせない（O13）。値は settings.json の `keep_awake`。
             // 止める手段を持つ OS（mac の caffeinate / Windows の SetThreadExecutionState /
             // Linux の systemd-inhibit）だけに出す。
@@ -4643,6 +4653,53 @@ mod tests {
             assert_eq!(view.page, SettingsPage::Mcp);
             assert!(view.search.read(cx).plain_text().is_empty());
         });
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// 削除ダイアログの「次回から確認しない」で切った確認（`confirm_worktree_delete: false`）を、
+    /// 「動作とエディタ」の行で戻せる。戻した値は settings.json に残る。
+    #[gpui::test]
+    fn the_worktree_delete_confirmation_can_be_turned_back_on(cx: &mut gpui::TestAppContext) {
+        let path = std::env::temp_dir().join(format!(
+            "necoder-settings-worktree-delete-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{ "onboarded": true, "confirm_worktree_delete": false }"#,
+        )
+        .expect("seed");
+        cx.update(|cx| init(Some(path.clone()), None, cx));
+        let (view, cx) = cx.add_window_view(|_window, cx| {
+            let mut view = SettingsView::new(Theme::dark(), gpui::red(), cx);
+            view.availability_pending = false;
+            view
+        });
+        view.update(cx, |view, cx| {
+            view.search.update(cx, |search, cx| {
+                search.set_plain_text("confirm_worktree_delete", cx)
+            })
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let settings = get(cx);
+            assert!(!settings.confirm_worktree_delete);
+            let hits = view
+                .search_sections(&settings, cx)
+                .into_iter()
+                .map(|(page, _, hits)| (page, hits))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                hits,
+                vec![(SettingsPage::Preferences, 1)],
+                "「動作とエディタ」に行がある"
+            );
+            view.set_pref_bool("confirm_worktree_delete", true, cx);
+            assert!(get(cx).confirm_worktree_delete, "その場で効く");
+        });
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("読める")).expect("JSON");
+        assert_eq!(saved["confirm_worktree_delete"], true, "設定に残る");
         std::fs::remove_file(&path).ok();
     }
 

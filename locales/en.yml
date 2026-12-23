@@ -698,7 +698,8 @@ worktree_delete:
   unknown_base: Couldn't compare against the integration branch (there may be unmerged commits)
   branch_too: "The branch %{branch} is deleted too"
   safe: Nothing to lose (you can recreate it from the same branch)
-  skip_next: Don't ask again (skipped only when there is nothing to lose)
+  skip_next: Don't ask again (skipped only when there is nothing to lose; you can turn it back on in Settings)
+  deleted_without_asking: "Deleted the worktree without asking, because there was nothing to lose. Turn on \"Confirm before deleting a worktree\" in Settings to be asked again"
   cancel: Cancel
   confirm: Delete
 notify:
@@ -1161,6 +1162,8 @@ settings:
   pref_confirm_quit_sub: "Asks before closing while agents or terminals are running"
   confirm_quit_running: Only while busy
   confirm_quit_never: Never
+  pref_confirm_worktree_delete: Confirm before deleting a worktree
+  pref_confirm_worktree_delete_sub: "When off, you are still asked if there are uncommitted changes or commits not in the integration branch"
   pref_keep_awake: Keep awake while agents work
   keep_awake_working: While working
   keep_awake_off: "Off"
@@ -1239,8 +1242,6 @@ settings:
   remote_err_not_initialized: Phone connection is not initialized yet. Run `ne remote init` in a terminal.
   remote_err_relay_busy: The relay is busy. Wait about a minute, then generate the QR again.
   remote_err_device_limit: The device limit (8) is reached. Remove a device you no longer use, then try again.
-  remote_err_node: Node.js 22+ was not found. Install it, then try again.
-  remote_err_host_missing: Files required for mobile access are missing. Reinstall necoder.
   remote_err_host_start: The Remote host failed to start. See `~/.necoder/remote/host.log` for the reason.
   remote_err_relay: Could not reach the relay server. Check your network connection and try again.
   remote_err_timeout: Generating the QR timed out. Try again.

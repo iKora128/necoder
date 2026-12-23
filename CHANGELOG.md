@@ -5,23 +5,43 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+## [0.1.44] - 2026-12-23
+
+The terminal can now sit to the right of the editor, and mobile access runs inside necoder without Node.js. Remote SSH projects can create and remove Task worktrees, and deleting a worktree with confirmation turned off no longer flashes a dialog.
+
 ### Added
 
 - **Terminal on the right**: Settings › Behavior & editor › "Terminal position" puts the terminal to the right of the editor (or of the conversation in AI full screen) instead of below it. Drag its left edge to change the width. The palette command "Terminal: Switch between bottom and right" flips it too.
 
+### Changed
+
+- **Mobile access no longer needs Node.js**: the phone connection host (`ne remote`, Settings › Phone connection) now runs inside the necoder app itself. Node.js 22+ is no longer required, and the app no longer ships `control/host.mjs`. Your relay settings and device list stay as they are. A phone paired earlier keeps working unless its relay room expired after 30 days without the host running; pair it again in that case.
+
 ### Fixed
 
 - **Windows: "Reveal in Finder" and "Open with default app" did nothing**: in the file tree, on tabs and on links in the conversation, these called the macOS `open` command. On Windows they now use File Explorer, and the first one reads "Show in Explorer" (also on the notice after a download). The column view button no longer says "Finder-like" on Windows.
+- **Deleting a worktree with "Don't ask again" turned on flashed the dialog and deleted at once**: the dialog closed itself as soon as necoder had counted what you would lose, and the worktree was gone before you could read it. With confirmation off, necoder now counts first without opening the dialog. If there is nothing to lose (no uncommitted changes and no commits missing from the integration branch), it deletes the worktree and a toast says so; otherwise the dialog opens even with confirmation off. With confirmation on, only Delete deletes the worktree, and it can't be pressed while necoder is still counting. Settings › Behavior & editor has a new "Confirm before deleting a worktree" switch to turn the question back on.
+- **Linux: the editor's find bar ignored input methods**: with an IME such as ibus-mozc turned on, nothing you typed reached the find and replace fields (Ctrl+F). They are now regular text fields, so composing, moving the caret and selecting work there too. The search runs when you commit the text, not while you are composing.
+- **Remote SSH: creating and removing Task worktrees failed**: on an SSH project, "+ Task" and approved Captain proposals stopped with "path is outside remote project" right after the worktree was made next to the project, and removing a worktree from the rail or the cleanup view stopped with the same error. Both now work. Anything else outside the project is still refused.
 
 ### 日本語
+
+ターミナルをエディタの右に置けるようになり、スマホ連携は Node.js なしで necoder の中で動くようになりました。Remote SSH のプロジェクトでも Task の worktree を作って消せます。確認をオフにした worktree の削除で、ダイアログが一瞬出て消えることもなくなりました。
 
 ### 追加
 
 - **ターミナルを右に置ける**: 設定 › 動作とエディタ の「ターミナルの位置」で「右」を選ぶと、ターミナルがエディタ（AI 全画面なら会話）の右に並びます。幅は左端をドラッグして変えられます。パレットの「ターミナル: 下と右を切り替え」でも切り替えられます。
 
+### 変更
+
+- **スマホ連携に Node.js が要らなくなりました**: スマホと繋ぐホスト（`ne remote`・設定 › スマホ連携）が necoder 本体の中で動くようになり、Node.js 22 以上は要らなくなりました。`control/host.mjs` も同梱しなくなりました。リレーの設定と登録済みの端末はそのまま使えます。ただし、ホストが動かないまま 30 日を過ぎてリレーの部屋が期限切れになった端末は、もう一度ペアリングしてください。
+
 ### 修正
 
 - **Windows: 「Finder で表示」「既定のアプリで開く」が何もしない**: エクスプローラ・タブ・会話のリンクのどこから押しても、macOS の `open` を呼んでいました。Windows ではエクスプローラーを使い、前者は「エクスプローラーで表示」と出します（ダウンロード後の知らせも同じ）。カラム表示のボタンも Windows では「Finder 風」と添えません。
+- **「次回から確認しない」を入れていると、worktree の削除ダイアログが一瞬出て消え、そのまま削除される**: 失うものを数え終わった時点でダイアログを自動で閉じて消していたので、読む前に worktree が無くなっていました。確認がオフのときは、ダイアログを出さずに先に数えます。失うものが無い（未コミットの変更も、統合先に入っていないコミットも無い）ときは削除してトーストで知らせ、失うものがあれば確認がオフでもダイアログを出します。確認がオンのときは「削除する」を押したときだけ削除し、数えている間は押せません。設定 › 動作とエディタに「worktree を削除する前に確認する」を足したので、切った確認をここで戻せます。
+- **Linux: エディタの検索バーに IME で打てない**: ibus-mozc などの IME を有効にしていると、Ctrl+F の検索と置換の欄に何も入りませんでした。ふつうの入力欄に替えたので、変換に加えてカーソル移動や選択もできます。変換中は探さず、確定した時に探します。
+- **Remote SSH: Task の worktree の作成と削除が失敗する**: SSH のプロジェクトで「＋ Task」や Captain の分解案の承認をすると、worktree をプロジェクトの隣に作った直後に「path is outside remote project」で止まっていました。レールや片付けの画面から worktree を消す時も同じ理由で失敗していました。どちらも通るようにしました。それ以外のプロジェクトの外のパスは、今までどおり断ります。
 
 ## [0.1.43] - 2026-12-06
 

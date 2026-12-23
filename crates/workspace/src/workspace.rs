@@ -52,7 +52,6 @@ use chrome::terminal_on_right;
 mod client_decorations;
 mod commands;
 mod control_ipc;
-mod control_transport;
 mod control_view;
 mod dev_probes;
 mod dock_badge;
@@ -117,6 +116,7 @@ pub use quit_guard::{quit_now, request_quit, AppStorage};
 pub use system_notifications::install_agent_notifications;
 pub use terminal_settings::install_terminal_settings;
 // 制御 IPC の足回り（unix socket / 名前付きパイプ）。CLI 側（necoder の fleet.rs）も使う。
+// 実体は GPUI を知らない `control_transport` crate（スマホ連携のホスト `remote_control` も同じ物を使う）。
 pub use control_transport::{ControlListener, ControlStream};
 mod captain;
 mod captain_proposals;
@@ -640,6 +640,9 @@ struct FleetCellMenuState {
 /// （全置換は打ち切らず全件を対象にする）。
 const BUFFER_SEARCH_MAX: usize = 20_000;
 
+/// ⌘F バーの入力欄の字の大きさ（件数・プレースホルダと同じ 12px）。
+const BUFFER_SEARCH_FONT_SIZE: f32 = 12.0;
+
 /// ⌘F バッファ内検索/置換バーの状態（アクティブタブのエディタに対して働く・M10）。
 /// マッチ列はエディタ毎の状態なので、タブ/プロジェクト切替では畳む（持ち越さない）。
 pub(crate) struct BufferSearchState {
@@ -664,7 +667,12 @@ pub(crate) struct BufferSearchState {
     computed_for: Option<(u64, String, bool, bool)>,
     /// ⌘F を開いた時点の位置（Esc で戻す）。
     saved_position: PositionSnapshot,
-    focus: FocusHandle,
+    /// 検索語 / 置換の入力欄（IME の正しい `EditorView::plain`・端末の ⌘F バーと同じ作り）。
+    /// `query` / `replace` はこの写しで、変換中は確定するまで前の語のまま。
+    query_input: Entity<EditorView>,
+    replace_input: Entity<EditorView>,
+    /// 入力欄の購読（打つたびに探す・⏎・フォーカスで編集先を切替）。閉じると一緒に落ちる。
+    _subscriptions: Vec<Subscription>,
 }
 
 // ── LSP 補完ポップアップ（M7） ──
@@ -6544,5 +6552,253 @@ mod tests {
             }
         });
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// ⌘F バーの検証用: `notes.txt` を開いてエディタにフォーカスした窓（既定 keymap の `platform` 版）。
+    fn buffer_search_fixture(
+        cx: &mut gpui::TestAppContext,
+        platform: keymap_core::KeymapPlatform,
+    ) -> (Entity<Workspace>, &mut gpui::VisualTestContext, PathBuf) {
+        let (workspace, _terminal, cx, root) = terminal_key_fixture(cx, platform);
+        let notes = root.join("notes.txt");
+        std::fs::write(&notes, "hello world\nhello again\nこんにちは\n").unwrap();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_file_sync(notes, window, cx);
+            let editor = workspace.active_editor().unwrap();
+            window.focus(&editor.read(cx).focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        (workspace, cx, root)
+    }
+
+    fn finish_buffer_search_test(
+        workspace: &Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+        root: PathBuf,
+    ) {
+        workspace.update_in(cx, |workspace, _window, _cx| {
+            for session in workspace.project_sessions.sessions.iter_mut() {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+        });
+        if let Err(error) = std::fs::remove_dir_all(&root) {
+            eprintln!("一時ディレクトリを消せない（{}）: {error}", root.display());
+        }
+    }
+
+    /// ⌘F バーの（検索語, 置換, マッチ数, 現在マッチ, 置換の欄を打っているか）。
+    fn buffer_search_values(
+        workspace: &Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (String, String, usize, usize, bool) {
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            let state = workspace
+                .buffer_search
+                .as_ref()
+                .expect("⌘F バーが開いている");
+            (
+                state.query.clone(),
+                state.replace.clone(),
+                state.matches.len(),
+                state.current,
+                state.editing_replace,
+            )
+        })
+    }
+
+    fn active_editor_text(
+        workspace: &Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> String {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.active_editor().unwrap().read(cx).plain_text()
+        })
+    }
+
+    /// IME の確定文字を、打鍵の文字としてではなく**窓の入力ハンドラ**へ届ける。Linux（Wayland）の
+    /// ibus-mozc 等はこの経路で来るので、入力ハンドラの無い欄では捨てられる。テスト窓には IME の
+    /// 口が無いため、打鍵として拾われない修飾（fn）を付けて入力ハンドラまで落とす。
+    fn commit_ime_text(text: &str, cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(
+                gpui::Keystroke {
+                    modifiers: gpui::Modifiers::function(),
+                    key: "ime".into(),
+                    key_char: Some(text.into()),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    /// IME の確定文字が検索語と置換の欄に入る。以前のバーは `on_key_down` の `key_char` を拾うだけで
+    /// 入力ハンドラを持たず、Linux で IME が有効だと何も入らなかった。
+    #[gpui::test]
+    fn buffer_search_bar_accepts_committed_ime_text(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx, root) = buffer_search_fixture(cx, keymap_core::KeymapPlatform::Windows);
+        let before = active_editor_text(&workspace, cx);
+        cx.simulate_keystrokes("ctrl-f");
+        commit_ime_text("こんにちは", cx);
+        let (query, _, matches, ..) = buffer_search_values(&workspace, cx);
+        assert_eq!(query, "こんにちは", "確定文字が検索語に入る");
+        assert_eq!(matches, 1);
+
+        cx.simulate_keystrokes("ctrl-h");
+        commit_ime_text("さようなら", cx);
+        let (query, replace, ..) = buffer_search_values(&workspace, cx);
+        assert_eq!(query, "こんにちは");
+        assert_eq!(replace, "さようなら", "確定文字が置換の欄に入る");
+        assert_eq!(
+            active_editor_text(&workspace, cx),
+            before,
+            "裏のエディタには入らない"
+        );
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            active_editor_text(&workspace, cx),
+            "hello world\nhello again\nさようなら\n",
+            "置換の欄の ⏎ = 1 件置換"
+        );
+        finish_buffer_search_test(&workspace, cx, root);
+    }
+
+    /// macOS の keymap での ⌘F バーの操作（打鍵・⏎ / ⇧⏎・⌘V・Tab・⌘⏎・esc）。
+    #[gpui::test]
+    fn buffer_search_bar_keys_with_the_mac_keymap(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx, root) = buffer_search_fixture(cx, keymap_core::KeymapPlatform::MacOs);
+        let before = active_editor_text(&workspace, cx);
+        let selection = |workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                let editor = workspace.active_editor().unwrap();
+                let selection = editor.read(cx).buffer().selections()[0];
+                selection.range()
+            })
+        };
+        cx.simulate_keystrokes("right");
+        assert_eq!(selection(&workspace, cx), 1..1);
+
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("hellox");
+        cx.simulate_keystrokes("backspace");
+        let values = buffer_search_values(&workspace, cx);
+        assert_eq!((values.0.as_str(), values.2), ("hello", 2));
+        // キャレット（1 文字目の後ろ）から後ろで最初の一致が現在マッチ。⏎ = 次・⇧⏎ = 前。
+        let current = values.3;
+        cx.simulate_keystrokes("enter");
+        assert_eq!(buffer_search_values(&workspace, cx).3, 1 - current);
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(buffer_search_values(&workspace, cx).3, current);
+        assert_eq!(buffer_search_values(&workspace, cx).0, "hello");
+
+        // 置換行が無い間の Tab と ⌘⏎ は何もしない。
+        cx.simulate_keystrokes("tab cmd-enter");
+        let values = buffer_search_values(&workspace, cx);
+        assert_eq!((values.0.as_str(), values.4), ("hello", false));
+        assert_eq!(active_editor_text(&workspace, cx), before);
+
+        // esc = 開いた位置へ戻って閉じる。
+        cx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.buffer_search.is_none()));
+        assert_eq!(selection(&workspace, cx), 1..1);
+
+        // エディタの選択が語の初期値。続けて打つと語の後ろに付く。
+        cx.simulate_keystrokes("cmd-left shift-right shift-right shift-right cmd-f");
+        assert_eq!(buffer_search_values(&workspace, cx).0, "hel");
+        cx.simulate_input("lo");
+        assert_eq!(buffer_search_values(&workspace, cx).0, "hello");
+
+        // ⌥⌘F で置換行。Tab / ⇧Tab で欄を入れ替え、⌘V は打つ先の欄へ入る。
+        cx.simulate_keystrokes("cmd-alt-f");
+        assert!(buffer_search_values(&workspace, cx).4);
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("bye".into())));
+        cx.simulate_keystrokes("cmd-v");
+        assert_eq!(buffer_search_values(&workspace, cx).1, "bye");
+        cx.simulate_keystrokes("tab");
+        assert!(!buffer_search_values(&workspace, cx).4);
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(" world\nhello".into()))
+        });
+        cx.simulate_keystrokes("cmd-v");
+        let values = buffer_search_values(&workspace, cx);
+        assert_eq!(values.0, "hello world\nhello", "複数行もそのまま貼れる");
+        assert_eq!(
+            (values.1.as_str(), values.2),
+            ("bye", 1),
+            "行をまたいで探す"
+        );
+        for _ in 0..12 {
+            cx.simulate_keystrokes("backspace");
+        }
+        assert_eq!(buffer_search_values(&workspace, cx).0, "hello");
+        cx.simulate_keystrokes("shift-tab");
+        assert!(buffer_search_values(&workspace, cx).4);
+        cx.simulate_input("!");
+        assert_eq!(buffer_search_values(&workspace, cx).1, "bye!");
+
+        // ⌘⏎ = 全置換（どちらの欄からでも）。
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(
+            active_editor_text(&workspace, cx),
+            "bye! world\nbye! again\nこんにちは\n"
+        );
+        finish_buffer_search_test(&workspace, cx, root);
+    }
+
+    /// IME の変換中は探さず確定で探す。変換中の ⏎ 系 / esc はバーの操作にしない。
+    #[gpui::test]
+    fn buffer_search_bar_waits_for_the_ime_to_commit(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        let (workspace, cx, root) = buffer_search_fixture(cx, keymap_core::KeymapPlatform::Windows);
+        let before = active_editor_text(&workspace, cx);
+        cx.simulate_keystrokes("ctrl-h");
+        let (query_input, replace_input) = workspace.read_with(cx, |workspace, _| {
+            let state = workspace.buffer_search.as_ref().unwrap();
+            (state.query_input.clone(), state.replace_input.clone())
+        });
+        let is_focused = |input: &Entity<EditorView>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window))
+        };
+        // IME の文字はフォーカスのある欄の入力ハンドラへ届く。
+        assert!(is_focused(&replace_input, cx));
+        cx.simulate_keystrokes("tab");
+        assert!(is_focused(&query_input, cx));
+
+        query_input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "こんに", None, window, cx)
+        });
+        let (query, _, matches, ..) = buffer_search_values(&workspace, cx);
+        assert_eq!((query.as_str(), matches), ("", 0), "変換中は探さない");
+        cx.simulate_keystrokes("shift-enter ctrl-enter escape");
+        assert!(
+            query_input.read_with(cx, |input, _| input.has_marked_text()),
+            "変換中の文字が残る"
+        );
+        assert_eq!(active_editor_text(&workspace, cx), before);
+        query_input.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "こんにちは", window, cx)
+        });
+        let (query, _, matches, ..) = buffer_search_values(&workspace, cx);
+        assert_eq!((query.as_str(), matches), ("こんにちは", 1), "確定で探す");
+
+        cx.simulate_keystrokes("tab");
+        replace_input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "さよ", None, window, cx)
+        });
+        assert_eq!(buffer_search_values(&workspace, cx).1, "");
+        replace_input.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "さようなら", window, cx)
+        });
+        assert_eq!(buffer_search_values(&workspace, cx).1, "さようなら");
+        cx.simulate_keystrokes("ctrl-enter");
+        assert_eq!(
+            active_editor_text(&workspace, cx),
+            "hello world\nhello again\nさようなら\n"
+        );
+        cx.simulate_keystrokes("escape");
+        assert!(workspace.read_with(cx, |workspace, _| workspace.buffer_search.is_none()));
+        finish_buffer_search_test(&workspace, cx, root);
     }
 }

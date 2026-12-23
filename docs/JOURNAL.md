@@ -4593,3 +4593,47 @@
 - やったこと: 「Finder で表示」「既定のアプリで開く」が `/usr/bin/open` 決め打ちで Windows では何も起きなかった。Windows は `explorer.exe`（`/select,"<パス>"` を `raw_arg` で渡す・終了コードは見ない・`/` 区切りは `\` に揃える）。文言はエクスプローラ・タブ・会話のリンクのメニュー（`project::REVEAL_LABEL_KEY`）とダウンロード後のトースト（`REVEAL_TOAST_KEY`）で「エクスプローラーで表示」、カラム表示のボタンは Windows で「Finder 風」を外す。
 - 経緯: 11-23 に手元でクラッシュ修正（#83・#84）と一緒に作っていたが、クラッシュ修正は別の実装で #86 として先に main に入った。手元の 11-23 の作業一式は `fix/windows-link-crash`（673ac46）に残し、main へはこの件だけを移した。
 - 残: 「エクスプローラーで表示」「既定のアプリで開く」は実機で押していない。「ゴミ箱に入れる」（`move_to_trash_local`）は `/usr/bin/trash` → `osascript` しか無く、Windows では失敗するはず（未確認・未着手）。
+
+## 2026-12-16 — worktree の削除ダイアログが一瞬出て消え、読む前に削除される
+- 症状: ダイアログの「次回から確認しない」を一度入れると（`confirm_worktree_delete = false`）、次の削除でダイアログが一瞬出て消え、押していないのに worktree が消える。設定画面に行が無く、切った確認を画面から戻せない。確認オンでも、集計中に「削除する」を押すと何を失うか見せる前に消せた。
+- 原因: `request_worktree_delete` が設定に関係なくダイアログを先に出し、背景の集計が 0/0（未コミット 0・未統合 0）で確認オフなら、出したダイアログを閉じて削除していた。
+- 対処（`worktree_delete.rs`）: 出すかどうかを**出す前に**決める。確認オフはダイアログを出さずに数え、0/0 なら数え終わってから消してトースト（`worktree_delete.deleted_without_asking`）で知らせる。失うものがあれば数えた結果入りでダイアログを出す（`finish_unconfirmed_worktree_delete`）。数えている間にレールの index が別物になっていたら（root で照合）何もしない。確認オンは「削除する」だけが消し、集計中は薄く見せて押しても断る。設定 › 動作とエディタの「終了時の確認」の次に「worktree を削除する前に確認する」を足した。削除の実行（`delete_slot_worktree_impl`）は変えていない。
+- 試験: `workspace` の `worktree_delete::tests` 4 本（実 git）と `settings` の `the_worktree_delete_confirmation_can_be_turned_back_on`。前者のうち確認オン・確認オフ 0/0 の 2 本は、修正前のコードで落ちることを確かめた。
+- 学び/罠: 「黙って実行」の分岐を背景の仕事の戻りに置くと、「ダイアログが勝手に消えた」に見える。省略するなら出す前に決め、出したら人間が閉じるまで閉じない。
+- 目視: Linux（XWayland・隔離した `NECODER_HOME`）で、確認オンのダイアログ（日英）・確認オフで変更なしの削除とトースト・確認オフで変更ありのダイアログ・設定の行を見た。チェックボックスの文が長くなってダイアログの余白からはみ出したので、折り返すようにした。
+- 残: 実際のクリックでの通し（トグルの切り替え・集計中の「削除する」）と macOS / Windows。
+
+## 2026-12-16 — Linux + IME でエディタの ⌘F（Ctrl+F）バーに打てない
+- やったこと: 検索語・置換の欄を、バーの `on_key_down` で `key_char` を拾う手書き入力から `EditorView::plain` の 2 つの入力欄へ替えた（`overlays.rs` の `open_buffer_search_impl` / `on_buffer_search_input_changed`、`chrome.rs` の `render_buffer_search_bar`）。⏎ = `ComposerEvent::Submit`、⇧⏎ / ⌘⏎ / Tab / esc はバーの `capture_action` / `on_action`。変換中は探さず確定で探す
+- 変えていないこと: 選択が語の初期値になり続けて打つと後ろに付く・複数行の貼り付けで行をまたいで探す・esc で開いた位置へ戻る。`buffer_search_bar_keys_with_the_mac_keymap` は修正前のコードでも通る（⌘⏎ だけは Linux のホストでは Ctrl+Enter に読み替えて確認）
+- 検証: `buffer_search_bar_accepts_committed_ime_text`（窓の入力ハンドラへ確定文字を届ける・修正前は検索語が空のまま失敗）/ `buffer_search_bar_waits_for_the_ime_to_commit`（変換中 → 確定・両方の欄）。Linux の実画面で空の欄と両方の欄に語が入った状態を目視
+- 学び/罠: gpui の Wayland は IME の変換中・確定の文字を KeyDown ではなく `handle_ime` → フォーカス要素の入力ハンドラへ渡す。入力ハンドラの無い欄では黙って捨てられるので、1 行の入力欄を手書きで作らない。`EditorView` は作った時のテーマを持つため、開いたままテーマを替える経路（`apply_theme`）に足すのを忘れない
+- 次: 実機の ibus-mozc で打って確定するところと、mac の実機での ⌘F は未確認
+
+## 2026-12-16 — Remote SSH で Task の worktree の作成と削除が「path is outside remote project」で失敗する
+- 症状: SSH のプロジェクトで分解案の行を承認する・＋ Task を押すと、worktree とブランチは接続先にできるのに「path is outside remote project: …-worktrees/<名前>: prefix not found」で止まる。worktree を開いたスロットをレールから消す・片付けで消す時も同じ文言で失敗する。
+- 原因: worktree は手元と同じく project root の**隣**（`<root>-worktrees/<名前>`）に置くが、`RemoteHost::relative_to` も daemon も開いた root の中しか通さない。作成は、作った worktree を統合先の host で開く所（`Worktree::with_host` → `canonicalize`）で落ちた。削除は逆向きで、worktree の host（root = その worktree）のまま本体の作業ツリーを cwd にして `git worktree remove` / `git branch -D` を叩いていた。
+- 直し:
+  - 作成: `RemoteHost::worktree_host` が、`task_worktree_dir(root)` の直下の worktree の中のパスだけを、worktree ごとに開く子の project へ送る（作るだけでは通信せず、最初の request が `OpenProject`）。`Worktree::with_host` / `trusted` は `Host::worktree_scoped` で子の host に持ち替える（監視・端末・プロセスが統合先ではなく worktree に向く）。置き場の場所の計算は host に移し、`project::task_worktree_dir` もそれを呼ぶ。
+  - 削除: `project::remove_worktree_from_main_on` が、本体の root を `Host::host_for_project` で開いた host に持ち替えて git を叩く。レール（`delete_slot_worktree_impl`）と片付け（`delete_if_nothing_to_lose`）の両方がこれを通る。
+  - 断る範囲は緩めていない: 置き場そのもの・`..` で抜ける書き方・隣の別フォルダ（`<root>-worktrees-old` のような前方一致も）・外を指すリンクは断る。子は、daemon が開いた root が頼んだ場所と違えば断る（`pinned`）。protocol と daemon は変えていない（接続先の配備し直しは要らない）。
+- 検証: 同じプロセスの daemon に実 protocol で繋ぐ `RemoteHost::connect_in_process`（feature `test-support`）を足し、承認 → worktree を作る → レールから消す、片付け、root の外を断る、を試験にした。直す前のコードで失敗し、直した後に通る。
+- 学び/罠: `LocalHost` はパスの範囲を見ないので、SSH でだけ起きるこの種の不具合は手元の試験では見えない。
+- 残: 実際の SSH 接続先と、Windows クライアントからは未確認。
+
+## 2026-12-10 — スマホ連携のホストを Rust へ（`ne remote` が Node.js 無しで動く）
+- きっかけ: 本人の方針「CLI は Go や Rust の静的リンクなシングルバイナリであるべき」。PC 側で Node.js 22+ を求めていたのは `ne remote` のホスト（`relay/host`・同梱の `control/host.mjs`）だけだった
+- やったこと:
+  - `crates/remote_control` を新設（GPUI を知らない）。旧 cli.mjs / bridge.mjs / ipc.mjs / platform.mjs / storage.mjs を `cli` / `bridge` / `link` / `ipc` / `store` へ。暗号は `channel`（crypto.mjs と同じ契約）と `push`（VAPID・aes128gcm）、通信は `net`（rustls + ring + OS の証明書検証・tungstenite）、QR は `qr`、caffeinate / pmset / ioreg は `power`。`necoder remote …` は `remote_control::run` を直接呼び、常駐は同じ実行ファイルを `remote serve` で切り離して起こす
+  - `control_transport` を workspace の内側から独立した crate へ（GUI とホストが同じ unix socket / 名前付きパイプの口を使う）
+  - 互換の固定: `relay/scripts/remote-vectors.mjs` が crypto.mjs を乱数と使い捨て鍵だけ固定して動かし、`crates/remote_control/testdata/vectors.json`（握手・共有鍵・HKDF の鍵・封の両方向・HMAC・RFC 8291 付録 A・VAPID・PoW・端末の QR）を作る。`cargo test -p remote_control` と relay の `npm test`（`test/remote-vectors.test.mjs`）の両方が確かめる
+  - 旧ホストのテスト（bridge / host-lifecycle / platform）は Rust へ移植。ブラウザ試験・PWA の撮影・本番の疎通確認は GUI を含まないホストの example（`remote_host`）を偽の GUI と動かす（`relay/test/rust-host.mjs`）
+  - bundle-mac / linux / windows と release.yml から host.mjs の同梱と Node.js のセットアップを外し、Windows のインストーラは上書き時に古い `control\` を消す。設定画面の `node_missing` / `host_not_bundled` / `host_not_built` と文言 2 つを撤去
+- 検証: `cargo test -p remote_control`（39）・`-p control_transport -p i18n -p settings -p necoder -p workspace`、relay の `npm run check` / `npm test` / `npm run build` / `npx playwright test`（chromium + webkit 10 本・本物のホスト）/ `npm run test:production`（本番リレー）。**移行の実機確認**: 隔離した状態で、今配っている Node.js のホスト（`/Applications/necoder.app` の host.mjs）と本番の PWA をペアリング → Node.js のホストを止める → 同じ状態ファイルで `necoder remote start` → PWA が保存済みの鍵のまま「接続済み」に戻り、送った指示が偽の GUI に届く。Rust のホストでの新規ペアリングも通り、一時 room は revoke で削除。PATH に node が無い環境で init / start / status / devices-json / stop
+- 学び/罠:
+  - rustls 0.23.48 は ring の既定 provider を「post-quantum が無い」として deprecated にした。aws-lc-rs は OpenSSL ライセンスの部分を含み AGPL の配布と相容れないので ring のまま（`#[allow(deprecated)]` と理由を `net::tls` に）
+  - p256 0.13 の crypto-bigint 0.5 に RUSTSEC-2026-0387（定数時間でない演算）。0.14 へ上げた（digest 0.11 系が木に並ぶ）。tungstenite は 0.30 だと sha1 0.11 / rand 0.10 を引くので 0.29
+  - 止める時、管理用の口の accept を自分で繋いで起こしてから join していたが、口のファイルを外から消されると起こせずに固まった（`npm run test:production` で発見）。待つのを 1 秒に区切り、回帰テスト `stops_even_when_the_admin_socket_file_was_removed`
+  - Playwright の `/disconnect` を「ホストを落として起こし直し終えるまで待つ」にすると、PWA が戻った後に「PC に接続できません」を探して落ちる。落としたところで返し、裏で 2 秒後に起こし直す
+  - cargo-deny の advisories に serde_json 1.0.150 の 3 件（RUSTSEC-2026-0649 / 0650 / 0659）が main から出ていた（CI の audit-deps が赤い）。同じブランチの別コミットで 1.0.157 へ上げた（Cargo.lock だけ・ほかの依存は動かない）
+- 次: Windows 実機での `ne remote`（起動・ACL・GUI との接続）、本人のスマホ（ペアリング済みの端末）での実機確認

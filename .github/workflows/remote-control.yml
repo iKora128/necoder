@@ -1,9 +1,11 @@
 name: Remote control
+# PC 側のホスト（`ne remote`）は crates/remote_control（Rust・necoder 本体に入る）。その単体試験は CI の
+# `cargo test --workspace`（mac / Windows）が回す。ここはリレーと PWA と、本物のホストを繋いだブラウザ試験。
 on:
   push:
-    paths: ['relay/**', '.github/workflows/remote-control.yml']
+    paths: ['relay/**', 'crates/remote_control/**', 'crates/control_transport/**', '.github/workflows/remote-control.yml']
   pull_request:
-    paths: ['relay/**', '.github/workflows/remote-control.yml']
+    paths: ['relay/**', 'crates/remote_control/**', 'crates/control_transport/**', '.github/workflows/remote-control.yml']
 permissions:
   contents: read
 jobs:
@@ -29,6 +31,13 @@ jobs:
       - run: npm run build
       - if: runner.os == 'macOS'
         run: npx playwright install chromium webkit
+      # ブラウザ試験は本物のホスト（GPUI を含まない example）を偽の GUI と動かす（test/rust-host.mjs）。
+      # toolchain は rust-toolchain.toml（1.95.0）で固定 → rustup が自動取得。
+      - if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'macOS'
+        working-directory: .
+        run: cargo build --locked -p remote_control --example remote_host
       - if: runner.os == 'macOS'
         run: npm run test:browser
       # 落ちた時の Playwright trace（playwright.config の retain-on-failure）を持ち帰る。

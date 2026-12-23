@@ -64,11 +64,7 @@ jobs:
           echo "version OK: v${CARGO_VERSION}"
       # toolchain は rust-toolchain.toml（1.95.0）で固定 → rustup が自動取得。
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: relay/package-lock.json
+      # スマホ連携のホストは本体に入っている（remote_control crate）＝ Node.js も relay のビルドも要らない。
       - name: Pillow（アイコン .icns 生成に使う）
         run: pip3 install --break-system-packages pillow
 
@@ -253,22 +249,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: relay/package-lock.json
-      - name: Remote host の検証とビルド
-        working-directory: relay
-        run: |
-          npm ci
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # スマホ連携のホストは necoder.exe に入っている（remote_control crate）。その検証は CI の
+      # check-windows（`cargo test --workspace`・名前付きパイプの管理用の口を含む）が毎 push で回している。
       # ここに W0（移植の現在地を測る `cargo check --workspace --keep-going`）があったが
       # 2026-08-25 に外した。移植が終わり **CI の check-windows が同じ検査を毎 push で
       # 回している**ので用済みで、しかも下の build とは RUSTFLAGS が違う（+crt-static）＝
@@ -366,7 +348,7 @@ jobs:
         env:
           NECODER_REQUIRE_REMOTE_SERVERS: '1'
         run: |
-          ./scripts/bundle-windows.ps1 -SkipBuild -SkipRelay -RequireInstaller -TargetDir target
+          ./scripts/bundle-windows.ps1 -SkipBuild -RequireInstaller -TargetDir target
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: success()
@@ -406,22 +388,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: relay/package-lock.json
       # gpui の Linux（wayland / x11 feature・crates/necoder/Cargo.toml）がリンクする物。
       - name: GPUI Linux の依存
         run: |
           sudo apt-get update
           sudo apt-get install -y libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libxcb1-dev libzstd-dev libasound2-dev libfontconfig1-dev libfreetype6-dev libssl-dev
-      - name: Remote host のビルド
-        working-directory: relay
-        run: |
-          npm ci
-          npm run build
       - name: Build（release）
         run: cargo build --locked --release -p necoder
       - uses: actions/download-artifact@v4
@@ -451,7 +423,9 @@ jobs:
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             file "$stage/remote/$target/necoder-remote-server" | grep -q ELF
           done
-          test -s "$stage/control/host.mjs"
+          # スマホ連携のホストは本体に入っている（2026-12-10 まで control/host.mjs を同梱していた）。
+          test ! -e "$stage/control"
+          "$stage/necoder" remote help
           test -x "$stage/install.sh"
           "$stage/necoder" cli --version
           objdump -T "$stage/necoder" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1

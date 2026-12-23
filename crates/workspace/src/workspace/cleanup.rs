@@ -730,7 +730,7 @@ fn measure_stakes(host: &dyn host::Host, root: &Path, bases: &[String]) -> Workt
 }
 
 /// 失うものが無ければ worktree を消す（`Ok(true)`）。数え直して何かあれば消さない（`Ok(false)`）。
-/// 消すのはメインの作業ツリーから（`git worktree remove --force`・ブランチは残す）。
+/// 消すのはメインの作業ツリーから・その root の host で（`git worktree remove --force`・ブランチは残す）。
 fn delete_if_nothing_to_lose(
     host: &dyn host::Host,
     root: &Path,
@@ -739,12 +739,10 @@ fn delete_if_nothing_to_lose(
     if !measure_stakes(host, root, bases).is_recoverable() {
         return Ok(false);
     }
-    let main = project::git_worktrees_on(host, root)
-        .into_iter()
-        .map(|worktree| worktree.path)
-        .find(|path| path != root)
+    let main = project::main_worktree_of_on(host, root)
         .ok_or_else(|| anyhow::anyhow!(i18n::t!("explorer.main_worktree_undeletable")))?;
-    project::remove_worktree_on(host, &main, root, true)?;
+    // SSH では `host` の root = この worktree。本体の dir はその外なので、本体の root の host で叩く。
+    project::remove_worktree_from_main_on(host, &main, root, None)?;
     Ok(true)
 }
 
@@ -810,6 +808,57 @@ mod tests {
             "未コミットの変更がある物は消さない"
         );
         assert!(dirty.join("a.txt").exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// SSH の片付け: worktree を開いた host（root = その worktree）からでも、本体の root の host に持ち替えて
+    /// 消せる（以前は本体を cwd にして「path is outside remote project」で失敗していた・2026-12-08）。
+    #[cfg(unix)]
+    #[test]
+    fn remote_worktrees_with_nothing_to_lose_are_deleted() {
+        let base = std::env::temp_dir().join(format!("necoder_cleanup_ssh_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(base.join("repo")).expect("作れる");
+        let base = std::fs::canonicalize(&base).expect("解決できる");
+        let repo = base.join("repo");
+        let git = |args: &[&str]| {
+            child_process::command("git")
+                .current_dir(&repo)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .expect("git を起動できる")
+        };
+        if !git(&["init", "-q", "-b", "main"]).status.success() {
+            return;
+        }
+        std::fs::write(repo.join("a.txt"), "1\n").expect("書ける");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "first"]);
+        let clean = base.join("repo-worktrees/clean");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "task/clean",
+            clean.to_str().expect("utf8"),
+        ]);
+        let remote: std::sync::Arc<dyn host::Host> =
+            host::RemoteHost::connect_in_process(&repo).expect("接続できる");
+        let scoped = remote
+            .host_for_project(&clean)
+            .expect("worktree を開いた host");
+        // 不具合の再現: worktree の host のまま本体を cwd にすると断られる。
+        let error = project::remove_worktree_on(scoped.as_ref(), &repo, &clean, true).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("path is outside remote project"),
+            "{error:#}"
+        );
+
+        let bases = vec!["main".to_string()];
+        assert!(delete_if_nothing_to_lose(scoped.as_ref(), &clean, &bases).expect("消せる"));
+        assert!(!clean.exists(), "消えた");
         std::fs::remove_dir_all(&base).ok();
     }
 

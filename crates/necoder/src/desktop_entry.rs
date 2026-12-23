@@ -23,7 +23,14 @@ const ICON_FILE_NAME: &str = "dev.necoder.editor.png";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon/necoder.png");
 
 /// 裏スレッドで `.desktop` とアイコンを最新にする。失敗しても起動は止めない（ログに出すだけ）。
+///
+/// **開発ビルド（debug）は書かない。** 書くと、`install.sh` で入れた普段使いのリリース版の登録が
+/// `target/debug/necoder` に乗っ取られ、アプリ一覧から開くたびに遅い開発ビルドが起動する
+/// （2026-12-10 実機で踏んだ）。開発ビルドを一覧に出したい時は `necoder register-desktop` を手で叩く。
 pub fn install_in_background() {
+    if cfg!(debug_assertions) {
+        return;
+    }
     let spawned = std::thread::Builder::new()
         .name("desktop-entry".into())
         .spawn(|| {

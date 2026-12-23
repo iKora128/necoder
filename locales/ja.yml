@@ -699,7 +699,8 @@ worktree_delete:
   unknown_base: 統合先と比較できませんでした（未統合のコミットがあるかもしれません）
   branch_too: "ブランチ %{branch} も削除します"
   safe: 失うものはありません（同じブランチから作り直せます）
-  skip_next: "次回から確認しない（失うものがないときだけ省略します）"
+  skip_next: "次回から確認しない（失うものがないときだけ省略します・設定で戻せます）"
+  deleted_without_asking: "失うものがないので、確認せずに worktree を削除しました。設定の「worktree を削除する前に確認する」で確認を戻せます"
   cancel: キャンセル
   confirm: 削除する
 notify:
@@ -1162,6 +1163,8 @@ settings:
   pref_confirm_quit_sub: エージェントやターミナルが実行中の場合、終了前に確認します
   confirm_quit_running: "動作中のときだけ"
   confirm_quit_never: "オフ"
+  pref_confirm_worktree_delete: worktree を削除する前に確認する
+  pref_confirm_worktree_delete_sub: オフでも、未コミットの変更か統合されていないコミットがあるときは確認します
   pref_keep_awake: 作業中はスリープさせない
   keep_awake_working: 作業中の間
   keep_awake_off: "オフ"
@@ -1240,8 +1243,6 @@ settings:
   remote_err_not_initialized: スマホ連携がまだ初期化されていません。ターミナルで `ne remote init` を実行してください。
   remote_err_relay_busy: 中継サーバが混み合っています。1分ほど置いてからもう一度発行してください。
   remote_err_device_limit: 登録済みの端末が上限（8台）です。使っていない端末を削除してから発行してください。
-  remote_err_node: Node.js 22以降が見つかりません。インストールしてから発行してください。
-  remote_err_host_missing: スマホ連携に必要なファイルがありません。necoder を再インストールしてください。
   remote_err_host_start: Remoteホストを起動できませんでした。`~/.necoder/remote/host.log` に理由が残ります。
   remote_err_relay: 中継サーバに接続できませんでした。ネット接続を確認してもう一度お試しください。
   remote_err_timeout: 発行が時間内に終わりませんでした。もう一度お試しください。
