@@ -7771,6 +7771,7 @@ dependencies = [
  "polling",
  "theme_core",
  "ui",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
