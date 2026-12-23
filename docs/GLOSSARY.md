@@ -96,7 +96,8 @@
 | ↳ **再生**（`session/load` でエージェントが送り直す過去の会話。開いた時だけ transcript に積む） | `AgentEvent::HistoryReplayed` / `acp_client::history::ReplayLog` | —（「以前の N 件は省略しました」の区切りだけ出る） | — |
 | ↳ **新しいセッションで続ける**（handoff。今の会話の抜粋を前置きに、同じタブで新しいセッションへ。要約はしない） | `AgentPanel::continue_in_new_session` / `Thread.handoff_preamble`（action `ContinueInNewSession`） | 新しいセッションで続ける | Continue in a new session |
 | ↳ **fork**（`/fork`。会話を複製した新しいタブへ移る。元の会話は元のタブに残る） | `AgentPanel::fork_active_thread` / `Thread.fork`（ACP `session/fork`） | fork | fork |
-| ↳ **区切り**（transcript の会話ではない一行: 省略・新しいセッション・Captain の会話の交代。エージェントには送らない。検索・前置きに入れない） | `Entry::Notice`（DB の role `notice`） | （文そのもの） | （the text itself） |
+| ↳ **裏の作業**（返事を終えた後もエージェントが続けている仕事。裏で走らせたコマンド・自分から動き直した走り・予約した起床。残っている間は自動停止の対象にしない・ARCHITECTURE §7.8） | `acp_client::background::BackgroundWork` / `AgentEvent::BackgroundWork` / `Thread.background` | バックグラウンドの作業 | Background tasks |
+| ↳ **区切り**（transcript の会話ではない一行: 省略・新しいセッション・Captain の会話の交代・裏の作業を残したままの停止。エージェントには送らない。検索・前置きに入れない） | `Entry::Notice`（DB の role `notice`） | （文そのもの） | （the text itself） |
 | ↳ **necoder の知らせ**（人ではなく necoder が書いてスレッドへ送った発話。Captain を起こす台帳の未読など。エージェントには user ターンとして届くが、transcript では人の発話と分けた灰色のカード。出所の名前は呼び手が渡す。「頼んだこと」「最終入力」・本文の一致には数えない。送る本文は `<necoder-event>` の印つき・DB は role `auto_prompt`＝再起動と再生を越えて残る・FLEET-V2 §3.6） | `Entry::AutoPrompt` / `AgentPanel::send_auto_prompt_to` | イベント · 〈時刻〉（〈出所〉） | Event · 〈time〉 (〈source〉) |
 | ↳ **前置き**（スレッドの送信に毎回付ける necoder の文脈。Captain の役割・現況・直近の采配。transcript には出さない・送る本文では `<necoder-context>` で囲み、再生では外す） | `AgentPanel::set_prompt_context` | （UI には出さない語） | — |
 | ↳ **前の会話**（新しいセッションで続けた・引き継げずに替わった会話 id。履歴で重ねて出さない鍵） | `thread_past_sessions`（storage） | — | — |
