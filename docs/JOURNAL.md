@@ -4620,3 +4620,20 @@
 - 検証: 同じプロセスの daemon に実 protocol で繋ぐ `RemoteHost::connect_in_process`（feature `test-support`）を足し、承認 → worktree を作る → レールから消す、片付け、root の外を断る、を試験にした。直す前のコードで失敗し、直した後に通る。
 - 学び/罠: `LocalHost` はパスの範囲を見ないので、SSH でだけ起きるこの種の不具合は手元の試験では見えない。
 - 残: 実際の SSH 接続先と、Windows クライアントからは未確認。
+
+## 2026-12-10 — スマホ連携のホストを Rust へ（`ne remote` が Node.js 無しで動く）
+- きっかけ: 本人の方針「CLI は Go や Rust の静的リンクなシングルバイナリであるべき」。PC 側で Node.js 22+ を求めていたのは `ne remote` のホスト（`relay/host`・同梱の `control/host.mjs`）だけだった
+- やったこと:
+  - `crates/remote_control` を新設（GPUI を知らない）。旧 cli.mjs / bridge.mjs / ipc.mjs / platform.mjs / storage.mjs を `cli` / `bridge` / `link` / `ipc` / `store` へ。暗号は `channel`（crypto.mjs と同じ契約）と `push`（VAPID・aes128gcm）、通信は `net`（rustls + ring + OS の証明書検証・tungstenite）、QR は `qr`、caffeinate / pmset / ioreg は `power`。`necoder remote …` は `remote_control::run` を直接呼び、常駐は同じ実行ファイルを `remote serve` で切り離して起こす
+  - `control_transport` を workspace の内側から独立した crate へ（GUI とホストが同じ unix socket / 名前付きパイプの口を使う）
+  - 互換の固定: `relay/scripts/remote-vectors.mjs` が crypto.mjs を乱数と使い捨て鍵だけ固定して動かし、`crates/remote_control/testdata/vectors.json`（握手・共有鍵・HKDF の鍵・封の両方向・HMAC・RFC 8291 付録 A・VAPID・PoW・端末の QR）を作る。`cargo test -p remote_control` と relay の `npm test`（`test/remote-vectors.test.mjs`）の両方が確かめる
+  - 旧ホストのテスト（bridge / host-lifecycle / platform）は Rust へ移植。ブラウザ試験・PWA の撮影・本番の疎通確認は GUI を含まないホストの example（`remote_host`）を偽の GUI と動かす（`relay/test/rust-host.mjs`）
+  - bundle-mac / linux / windows と release.yml から host.mjs の同梱と Node.js のセットアップを外し、Windows のインストーラは上書き時に古い `control\` を消す。設定画面の `node_missing` / `host_not_bundled` / `host_not_built` と文言 2 つを撤去
+- 検証: `cargo test -p remote_control`（39）・`-p control_transport -p i18n -p settings -p necoder -p workspace`、relay の `npm run check` / `npm test` / `npm run build` / `npx playwright test`（chromium + webkit 10 本・本物のホスト）/ `npm run test:production`（本番リレー）。**移行の実機確認**: 隔離した状態で、今配っている Node.js のホスト（`/Applications/necoder.app` の host.mjs）と本番の PWA をペアリング → Node.js のホストを止める → 同じ状態ファイルで `necoder remote start` → PWA が保存済みの鍵のまま「接続済み」に戻り、送った指示が偽の GUI に届く。Rust のホストでの新規ペアリングも通り、一時 room は revoke で削除。PATH に node が無い環境で init / start / status / devices-json / stop
+- 学び/罠:
+  - rustls 0.23.48 は ring の既定 provider を「post-quantum が無い」として deprecated にした。aws-lc-rs は OpenSSL ライセンスの部分を含み AGPL の配布と相容れないので ring のまま（`#[allow(deprecated)]` と理由を `net::tls` に）
+  - p256 0.13 の crypto-bigint 0.5 に RUSTSEC-2026-0387（定数時間でない演算）。0.14 へ上げた（digest 0.11 系が木に並ぶ）。tungstenite は 0.30 だと sha1 0.11 / rand 0.10 を引くので 0.29
+  - 止める時、管理用の口の accept を自分で繋いで起こしてから join していたが、口のファイルを外から消されると起こせずに固まった（`npm run test:production` で発見）。待つのを 1 秒に区切り、回帰テスト `stops_even_when_the_admin_socket_file_was_removed`
+  - Playwright の `/disconnect` を「ホストを落として起こし直し終えるまで待つ」にすると、PWA が戻った後に「PC に接続できません」を探して落ちる。落としたところで返し、裏で 2 秒後に起こし直す
+  - cargo-deny の advisories に serde_json 1.0.150 の 3 件（RUSTSEC-2026-0649 / 0650 / 0659）が main から出ていた（CI の audit-deps が赤い）。同じブランチの別コミットで 1.0.157 へ上げた（Cargo.lock だけ・ほかの依存は動かない）
+- 次: Windows 実機での `ne remote`（起動・ACL・GUI との接続）、本人のスマホ（ペアリング済みの端末）での実機確認

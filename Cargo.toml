@@ -158,12 +158,40 @@ windows-sys = { version = "0.61", features = [
   # 起動後に入れたツール（winget の Node.js・ネイティブ版 claude）の PATH をレジストリから拾う（host::refresh_search_path）
   "Win32_System_Registry",
 ] }
+# スマホ連携のホスト（remote_control・`necoder remote`）。2026-12-10 に Node.js のホスト（relay/host）から
+# 移した時に足した。E2E の暗号は PWA（relay/public/crypto.mjs）と同じ P-256 ECDH / HKDF-SHA256 / AES-GCM /
+# HMAC-SHA256 を RustCrypto（純 Rust・MIT OR Apache-2.0）で持つ。OpenSSL に依らないので、Windows の
+# `+crt-static` を崩さない。hkdf / hmac / sha2 / aes-gcm は依存ツリーに lock 済みの物（secret-service の
+# crypto-rust と同じ digest 0.10 系）を共有する。p256 だけは 0.14: 0.13 が使う crypto-bigint 0.5 に
+# RUSTSEC-2026-0387（定数時間のはずの演算が秘密に依存して分岐しうる）があり、直った crypto-bigint 0.7 は
+# 0.14 系にしか無い。代わりに p256（の ECDSA）が引く digest 0.11 系が木に並ぶ。
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "std"] }
+hkdf = "0.12"
+hmac = "0.12"
+aes-gcm = "0.10"
+subtle = "2"
+# 同上: リレーとの WebSocket（同期 API・TLS の層は自前で渡す）と、HTTP 応答の見出しの解析。MIT OR Apache-2.0。
+# 0.30 は sha1 0.11 / rand 0.10（digest 0.11 系）を引いて木を二重にするので 0.29 に留める。
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+httparse = "1"
+# 同上: TLS。rustls（Apache-2.0 OR ISC OR MIT）+ 暗号の実装に ring（静的リンク・OpenSSL 不要）。証明書は
+# OS の検証器に任せる（rustls-platform-verifier・MIT OR Apache-2.0）— necoder がほかの HTTPS で使う curl と
+# 同じく、OS に入れた社内 CA なども効く。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+# 同上: ペアリングの QR（端末への表示と、設定画面へ渡すモジュール列）。MIT OR Apache-2.0。
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 
 # 自作 crate（作る順は docs/ARCHITECTURE.md §2）
 # paths は依存ゼロの最下層（WINDOWS-PORT.md §D1）。設定・DB・ログの置き場を決める唯一の場所。
 paths = { path = "crates/paths" }
 # 子プロセスの Command を作る唯一の入口（Windows でコンソール窓を出さない）。依存ゼロの最下層。
 child_process = { path = "crates/child_process" }
+# 制御 IPC の足回り（unix socket / 名前付きパイプ・WINDOWS-PORT.md §D2）。GUI（workspace）と
+# スマホ連携のホスト（remote_control）が同じ物を使う。GPUI を知らない最下層。
+control_transport = { path = "crates/control_transport" }
+# スマホ連携のホスト（`necoder remote`・旧 relay/host の Node.js 版）。GPUI を知らない。
+remote_control = { path = "crates/remote_control" }
 cli_shim = { path = "crates/cli_shim" }
 agent_skills = { path = "crates/agent_skills" }
 theme_core = { path = "crates/theme_core" }

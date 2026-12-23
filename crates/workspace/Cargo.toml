@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 child_process.workspace = true
+control_transport.workspace = true
 paths.workspace = true
 anyhow.workspace = true
 gpui.workspace = true

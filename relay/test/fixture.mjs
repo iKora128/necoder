@@ -1,7 +1,7 @@
-// 隔離されたテスト用 GUI。実ユーザーの socket / 設定 / agent には接続しない。
+// 隔離されたテスト用 GUI と、本物のホスト（Rust・`necoder remote` と同じ物・test/rust-host.mjs）。
+// 実ユーザーの socket / 設定 / agent には接続しない。
 import http from 'node:http';
-import { Bridge } from '../host/bridge.mjs';
-import webpush from 'web-push';
+import { startHost } from './rust-host.mjs';
 let online = true, counter = 0;
 const detail = { id: 'thread-a', turn_id: 'turn-a', entries: [{ kind: 'agent', text: 'リモート接続のテストです。' }], permission: null, question: null };
 const list = pairs => pairs.map(([id, label]) => ({ id, label }));
@@ -21,10 +21,11 @@ const snapshot = { instance_id: 'fixture-a', projects: [{ id: 'project-a', name:
 const details = { 'thread-a': detail };
 let created = 0;
 const last = {}; // 最後に受けた new_thread / set_setting の引数（/last で返す）
-const bridge = new Bridge({ origin: 'http://localhost:8791', name: 'Test Mac', vapid: webpush.generateVAPIDKeys() }, [], {
-  persist: async () => {}, persistReceipts: async () => {},
-  ipc: async (method, params) => {
+const host = await startHost({ origin: 'http://localhost:8791', name: 'Test Mac',
+  gui: async (method, params) => {
     if (!online) throw new Error('gui_offline');
+    // 新しい端末の知らせ（GUI はトーストを出すだけ）。
+    if (method === 'remote_device_added') return null;
     if (method === 'remote_snapshot') return structuredClone(snapshot);
     if (method === 'remote_thread') return structuredClone(details[params.thread_id] ?? detail);
     if (method === 'remote_get_diff') return { diff: 'diff --git a/example.rs b/example.rs\n+remote ready', tracked_only: true };
@@ -58,25 +59,25 @@ const bridge = new Bridge({ origin: 'http://localhost:8791', name: 'Test Mac', v
     return { accepted: true };
   },
 });
-await bridge.poll();
-const timer = setInterval(() => bridge.poll().catch(console.error), 100);
+// ホストは 1.5 秒ごとに GUI を見に行く（旧 fixture のように poll を外から急かす口は無い）。
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://127.0.0.1:8792');
     let result = { ok: true };
-    if (url.pathname === '/pair') result = await bridge.pair('Browser test', ['project-a']);
-    else if (url.pathname === '/offline') { online = false; await bridge.poll(); }
-    else if (url.pathname === '/online') { online = true; await bridge.poll(); }
-    else if (url.pathname === '/disconnect') { for (const state of bridge.connections.values()) state.socket.terminate(); }
+    if (url.pathname === '/pair') result = await host.pair('Browser test', ['project-a']);
+    else if (url.pathname === '/offline') online = false;
+    else if (url.pathname === '/online') online = true;
+    // 回線断: ホストを落とし、少しおいて起こし直す（保存済みの端末でリレーへ繋ぎ直し、スマホが握手し直す）。
+    else if (url.pathname === '/disconnect') await host.disconnect();
     else if (url.pathname === '/permission') {
       detail.permission = { id: 'permission-a', title: 'Bash: echo test', complete: true, raw_input: '{"command":"echo test"}', diffs: [],
         options: [{ id: 'permission-a:0', kind: 'allow' }, { id: 'permission-a:1', kind: 'reject' }] };
-    } else if (url.pathname === '/revoke') result = await bridge.revoke(url.searchParams.get('room'));
+    } else if (url.pathname === '/revoke') result = await host.revoke(url.searchParams.get('room'));
     else if (url.pathname === '/count') result = { count: counter };
     else if (url.pathname === '/last') result = structuredClone(last);
     res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(result));
   } catch (error) { res.writeHead(500); res.end(error.message); }
 });
 server.listen(8792, '127.0.0.1');
-function stop() { clearInterval(timer); bridge.stop(); server.close(); }
+async function stop() { server.close(); await host.stop(); process.exit(0); }
 process.once('SIGTERM', stop); process.once('SIGINT', stop);

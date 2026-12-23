@@ -3,7 +3,7 @@
 
 ■ 起動するには
   necoder.exe（猫のアイコン）をダブルクリックしてください。
-  ほかのファイル（licenses フォルダ・control フォルダなど）は necoder.exe と同じ場所に置いたままにしてください。
+  ほかのファイル（licenses フォルダなど）は necoder.exe と同じ場所に置いたままにしてください。
 
 ■ スタートメニュー・デスクトップのショートカット・右クリックの「necoder で開く」が欲しい場合
   この zip ではなく、インストーラ版（necoder-windows-x64-setup.exe）を使ってください。

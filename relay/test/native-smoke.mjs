@@ -4,7 +4,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { ipc } from '../host/ipc.mjs';
+import { ipc } from './rust-host.mjs';
 const root = await mkdtemp('/tmp/ncr-');
 const project = path.join(root, 'project'), state = path.join(root, 'state'), socket = path.join(root, 'gui.sock');
 await mkdir(project); await mkdir(state);
