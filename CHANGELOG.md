@@ -5,6 +5,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+## [0.1.44] - 2026-12-23
+
+The terminal can now sit to the right of the editor, and mobile access runs inside necoder without Node.js. Remote SSH projects can create and remove Task worktrees, and deleting a worktree with confirmation turned off no longer flashes a dialog.
+
 ### Added
 
 - **Terminal on the right**: Settings › Behavior & editor › "Terminal position" puts the terminal to the right of the editor (or of the conversation in AI full screen) instead of below it. Drag its left edge to change the width. The palette command "Terminal: Switch between bottom and right" flips it too.
@@ -21,6 +25,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **Remote SSH: creating and removing Task worktrees failed**: on an SSH project, "+ Task" and approved Captain proposals stopped with "path is outside remote project" right after the worktree was made next to the project, and removing a worktree from the rail or the cleanup view stopped with the same error. Both now work. Anything else outside the project is still refused.
 
 ### 日本語
+
+ターミナルをエディタの右に置けるようになり、スマホ連携は Node.js なしで necoder の中で動くようになりました。Remote SSH のプロジェクトでも Task の worktree を作って消せます。確認をオフにした worktree の削除で、ダイアログが一瞬出て消えることもなくなりました。
 
 ### 追加
 
