@@ -5,11 +5,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ## [Unreleased]
 
+## [0.1.45] - 2026-12-24
+
+Text you are composing with an input method now shows in the terminal, so typing Japanese into Claude CLI works as you would expect.
+
 ### Fixed
 
 - **Terminal: text you were composing with an input method was invisible**: with Japanese, Chinese or Korean input methods (including tanukey), nothing appeared in the terminal until you confirmed the text, so typing into Claude CLI's input box looked like it did nothing. The text being composed now shows at the cursor, underlined, and long text wraps at the right edge. Candidate windows and inline predictions line up with it. Starting to type while scrolled up returns to the bottom.
 
 ### 日本語
+
+入力メソッドで変換中の文字がターミナルに見えるようになり、Claude CLI に日本語を打てるようになりました。
 
 ### 修正
 
