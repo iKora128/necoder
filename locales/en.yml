@@ -248,6 +248,7 @@ agent:
   thread_menu_close: Close
   handoff_note: Continuing in a new session. Your next message carries excerpts of the previous conversation
   handoff_divider: New session from here
+  idle_stop_divider: Stopped to free memory (background and scheduled tasks too)
   handoff_unavailable: "Can't continue in a new session (no conversation, running, or waiting for approval)"
   fork_command_description: Continue in a new tab with a copy of this conversation (the original stays)
   fork_command_hint: "[tab name]"

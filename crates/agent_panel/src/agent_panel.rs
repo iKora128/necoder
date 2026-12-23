@@ -1403,8 +1403,12 @@ struct Thread {
     /// いまのセッションを畳んでも会話を引き継げるか（エージェントが `loadSession` を広告）。
     /// `false` のスレッドのエージェントは自動では止めない（文脈が失われる）。
     session_resumable: bool,
-    /// エージェントが最後に働いた時刻（送信・ターン終了）。自動停止の起点。
+    /// エージェントが最後に働いた時刻（送信・ターン終了・ターンの外で自分から動いた時）。自動停止の
+    /// 起点。
     last_active_at_ms: i64,
+    /// ターンの外で続いている仕事（`AgentEvent::BackgroundWork` の最新の全量）。残っている間は
+    /// エージェントを自動で止めない（`idle.rs`）。プロセスの状態なので保存しない。
+    background: acp_client::background::BackgroundWork,
     /// ターンのトークンとコストの数え方（O11）。ターンが終わるたびに台帳 `turn_usage` へ書く。
     usage: usage::CostMeter,
     /// 今のセッションの使用量の鍵（R08）。セッションを立てた時の宛先と設定（`agent_servers.<id>.env`）で
@@ -1537,6 +1541,7 @@ impl Thread {
             chat: None,
             session_resumable: false,
             last_active_at_ms: 0,
+            background: Default::default(),
             usage: usage::CostMeter::default(),
             usage_key: None,
             stock_key: None,
@@ -2666,6 +2671,8 @@ pub struct AgentPanel {
     prewarmed: std::collections::HashSet<String>,
     /// 入力を始めたので起こし直したスレッド（[`Self::wake_agent_for_typing`]）。止めるたびに外す。
     typing_woken: std::collections::HashSet<String>,
+    /// 使っていないエージェントを止めに来る次の見回り（一発のタイマー・`idle.rs`）。
+    idle_sweep: Option<gpui::Task<()>>,
     /// 先張りで立てたセッションを持つスレッド id（古い順）。[`MAX_IDLE_PREWARMED_SESSIONS`] を
     /// 超えたら、まだ使われていない古い物から畳む。
     prewarm_order: Vec<String>,
@@ -3250,6 +3257,7 @@ PYEOF"#;
             prewarm_gen: 0,
             prewarmed: std::collections::HashSet::new(),
             typing_woken: std::collections::HashSet::new(),
+            idle_sweep: None,
             prewarm_order: Vec::new(),
             prewarm_allowed: true,
             prewarm_on_screen: true,
@@ -8624,6 +8632,21 @@ PYEOF"#;
             AgentEvent::TurnEnded { .. } | AgentEvent::Failed(_) | AgentEvent::AuthRequired { .. }
         );
         let turn_started = matches!(event, AgentEvent::TurnStarted);
+        // ターンの外で働いた印（裏の作業の知らせや予約した起床で、エージェントが自分から動き直した分）。
+        // 会話名やコマンド一覧のような、返事の後に遅れて届くだけの更新は入れない。
+        let background_changed = matches!(event, AgentEvent::BackgroundWork(_));
+        let worked_outside_turn = !thread.running
+            && (background_changed
+                || matches!(
+                    event,
+                    AgentEvent::AgentChunk(_)
+                        | AgentEvent::ThoughtChunk(_)
+                        | AgentEvent::ToolStarted(_)
+                        | AgentEvent::ToolUpdated(_)
+                        | AgentEvent::Plan(_)
+                        | AgentEvent::PermissionRequest { .. }
+                        | AgentEvent::ElicitationRequest { .. }
+                ));
         // 完了音・バンザイは**正常完了時のみ**（中断＝拒否/キャンセルや失敗では祝わない）。
         let turn_succeeded = matches!(
             event,
@@ -8667,6 +8690,8 @@ PYEOF"#;
                 thread.replay_pending = false;
                 // 起こしたばかりのセッション（先張りを含む）を、別スレッドの見回りが巻き込まないように。
                 thread.last_active_at_ms = now_unix_ms();
+                // 前のプロセスの裏の作業は、プロセスと一緒に終わっている。
+                thread.background = Default::default();
                 // 引き継げたか/引き継げなかったかの一言。前回 id が無い新規スレッドは黙って始める。
                 // 先張りだけで畳まれた白紙のスレッドも id を持つが、失う会話が無いので何も言わない。
                 let had_previous = thread.acp_session_id.is_some() && !thread.entries.is_empty();
@@ -8921,6 +8946,7 @@ PYEOF"#;
             }
             // ターンに使ったトークン（O11）。TurnEnded でコストと一緒に台帳へ書く。
             AgentEvent::TurnUsage(tokens) => thread.usage.observe_tokens(tokens),
+            AgentEvent::BackgroundWork(work) => thread.background = work,
             AgentEvent::Modes { modes, current } => {
                 thread.available_modes = modes
                     .into_iter()
@@ -9465,6 +9491,17 @@ PYEOF"#;
         // 先張りのまま 1 度も送らないセッションにはターン終了が来ない。立った時点でも見回りを予約する。
         if session_started {
             self.schedule_idle_agent_sweep(cx);
+        }
+        // ターンの外で働いた分も「使った」に数える（ターン終了は来ない）。
+        if worked_outside_turn {
+            if let Some(thread) = self.threads.get_mut(thread_index) {
+                thread.last_active_at_ms = now_unix_ms();
+            }
+            // 裏の作業が変われば、待つ時間は伸びも縮みもする。本文の増分は数が多いので、予約がある
+            // うちは仕掛け直さない（来た時にまだ早ければ、見回りが自分で次を決める）。
+            if background_changed || self.idle_sweep.is_none() {
+                self.schedule_idle_agent_sweep(cx);
+            }
         }
         if permission_waiting {
             self.sync_running_registry(cx); // Blocked をレール/フッター/⌘O のロールアップへ即時反映
@@ -15702,6 +15739,7 @@ fn seed_threads() -> Vec<Thread> {
         chat: None,
         session_resumable: false,
         last_active_at_ms: 0,
+        background: Default::default(),
         usage: usage::CostMeter::default(),
         usage_key: None,
         stock_key: None,
