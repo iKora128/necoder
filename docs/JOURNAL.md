@@ -4602,3 +4602,10 @@
 - 学び/罠: 「黙って実行」の分岐を背景の仕事の戻りに置くと、「ダイアログが勝手に消えた」に見える。省略するなら出す前に決め、出したら人間が閉じるまで閉じない。
 - 目視: Linux（XWayland・隔離した `NECODER_HOME`）で、確認オンのダイアログ（日英）・確認オフで変更なしの削除とトースト・確認オフで変更ありのダイアログ・設定の行を見た。チェックボックスの文が長くなってダイアログの余白からはみ出したので、折り返すようにした。
 - 残: 実際のクリックでの通し（トグルの切り替え・集計中の「削除する」）と macOS / Windows。
+
+## 2026-12-16 — Linux + IME でエディタの ⌘F（Ctrl+F）バーに打てない
+- やったこと: 検索語・置換の欄を、バーの `on_key_down` で `key_char` を拾う手書き入力から `EditorView::plain` の 2 つの入力欄へ替えた（`overlays.rs` の `open_buffer_search_impl` / `on_buffer_search_input_changed`、`chrome.rs` の `render_buffer_search_bar`）。⏎ = `ComposerEvent::Submit`、⇧⏎ / ⌘⏎ / Tab / esc はバーの `capture_action` / `on_action`。変換中は探さず確定で探す
+- 変えていないこと: 選択が語の初期値になり続けて打つと後ろに付く・複数行の貼り付けで行をまたいで探す・esc で開いた位置へ戻る。`buffer_search_bar_keys_with_the_mac_keymap` は修正前のコードでも通る（⌘⏎ だけは Linux のホストでは Ctrl+Enter に読み替えて確認）
+- 検証: `buffer_search_bar_accepts_committed_ime_text`（窓の入力ハンドラへ確定文字を届ける・修正前は検索語が空のまま失敗）/ `buffer_search_bar_waits_for_the_ime_to_commit`（変換中 → 確定・両方の欄）。Linux の実画面で空の欄と両方の欄に語が入った状態を目視
+- 学び/罠: gpui の Wayland は IME の変換中・確定の文字を KeyDown ではなく `handle_ime` → フォーカス要素の入力ハンドラへ渡す。入力ハンドラの無い欄では黙って捨てられるので、1 行の入力欄を手書きで作らない。`EditorView` は作った時のテーマを持つため、開いたままテーマを替える経路（`apply_theme`）に足すのを忘れない
+- 次: 実機の ibus-mozc で打って確定するところと、mac の実機での ⌘F は未確認

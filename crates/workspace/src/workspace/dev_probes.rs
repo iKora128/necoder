@@ -1865,12 +1865,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.open_buffer_search_impl(replace.is_some(), window, cx);
-        if let Some(state) = self.buffer_search.as_mut() {
-            state.query = query;
+        if let Some(state) = self.buffer_search.as_ref() {
+            let (query_input, replace_input) =
+                (state.query_input.clone(), state.replace_input.clone());
+            query_input.update(cx, |input, cx| input.set_plain_text(&query, cx));
             if let Some(replace) = replace {
-                state.replace = replace;
+                replace_input.update(cx, |input, cx| input.set_plain_text(&replace, cx));
             }
         }
+        self.on_buffer_search_input_changed(cx);
         self.refresh_buffer_search(true, cx);
     }
 }
