@@ -1,7 +1,7 @@
 //! 端末のグリッドを塗る custom Element。
 //!
 //! 塗る順（後ほど上）: 面 → 既定でない背景 → 検索の一致 → 選択 → カーソル → 文字 → 装飾
-//! （下線・取り消し線・リンクの下線）。**選択は背景の後**: 先に敷くと色付きの背景
+//! （下線・取り消し線・リンクの下線）→ 変換中の文字（IME の前編集）。**選択は背景の後**: 先に敷くと色付きの背景
 //! （`ls --color`・TUI の帯）の上で選択が見えなかった（2026-09-26・実画面で確認）。
 //!
 //! 下線は SGR 4 の全種（単線・二重 4:2・波線 4:3・点線 4:4・破線 4:5）と下線色（SGR 58）。
@@ -12,7 +12,7 @@ use alacritty_terminal::index::Point as AlacPoint;
 use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::Match;
-use alacritty_terminal::vte::ansi::CursorShape;
+use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor};
 use gpui::{
     fill, point, px, size, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
@@ -21,6 +21,7 @@ use gpui::{
 };
 use theme_core::Theme;
 
+use crate::preedit::Preedit;
 use crate::{
     ansi_to_hsla, background_hsla, is_default_background, term_probe, GridFrame, RenderCell,
     TerminalColors, TerminalLink, TerminalView,
@@ -57,6 +58,8 @@ pub(crate) struct TerminalPrepaint {
     columns: usize,
     /// 文字の大きさ（見た目の設定・O25）。セルごとの shape に使う。
     font_size: Pixels,
+    /// 変換中の文字（IME の前編集）の配置。変換中でなければ None。
+    preedit: Option<Preedit>,
     hitbox: Hitbox,
 }
 
@@ -287,6 +290,7 @@ impl Element for TerminalElement {
                 current_match: content.current_match.clone(),
                 columns,
                 font_size,
+                preedit: terminal.preedit(),
                 hitbox,
             }
         })
@@ -397,8 +401,9 @@ impl Element for TerminalElement {
         // ④ カーソル。アプリの指定した形（ブロック / 下線 / 縦棒）。フォーカスが無い時は
         // ブロックを輪郭にし、線の形は薄くする。Hidden（アプリが隠した）は描かない。
         // スクロールバック閲覧中は現在行が下へはみ出すので、面内にある時だけ描く。
+        // 変換中は出さない（変換中のカーソルを ⑦ で描く）。
         let mut filled_cursor = None;
-        if let Some(cursor) = prepaint.cursor {
+        if let Some(cursor) = prepaint.cursor.filter(|_| prepaint.preedit.is_none()) {
             let position = cell_origin(cursor);
             let inside = position.y >= bounds.origin.y
                 && position.y + line_height <= bounds.origin.y + bounds.size.height;
@@ -445,8 +450,21 @@ impl Element for TerminalElement {
         }
 
         // ⑤ セル文字（1 セル 1 shape。v1 はバッチ無し）と装飾（下線・取り消し線）。
+        // 変換中の文字が重なるセルは描かない（全角の左半分にだけ重なると、右半分が残って見える）。
+        let preedit_spans = prepaint
+            .preedit
+            .as_ref()
+            .map(Preedit::spans)
+            .unwrap_or_default();
         for cell in &prepaint.cells {
             if cell.flags.contains(Flags::WIDE_CHAR_SPACER) || cell.flags.contains(Flags::HIDDEN) {
+                continue;
+            }
+            let row = cell.point.line.0 + display_offset as i32;
+            if preedit_spans
+                .iter()
+                .any(|span| span.contains(row, cell.point.column.0))
+            {
                 continue;
             }
             // 反転（`\e[7m`）は文字色と背景色を入れ替える（既定の背景は面の色になる）。
@@ -548,6 +566,75 @@ impl Element for TerminalElement {
                 },
             );
         }
+        // ⑦ 変換中の文字（IME の前編集）。確定まで PTY へ送らないのでグリッドには無く、カーソルの位置から
+        // 上に重ねて描く（並べ方は `preedit`）。面の色の下地で下の文字を隠し、下線で未確定と分かるように
+        // する。IME が選んでいる文節は下線を太くし、選んでいなければ変換中のカーソルに縦棒を立てる。
+        if let Some(preedit) = &prepaint.preedit {
+            let position = |row: i32, column: usize| {
+                point(
+                    origin.x + cell_width * (column as f32),
+                    origin.y + line_height * (row as f32),
+                )
+            };
+            let color = ansi_to_hsla(AnsiColor::Named(NamedColor::Foreground), theme, colors);
+            for span in &preedit_spans {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        position(span.row, span.column),
+                        size(cell_width * (span.width as f32), line_height),
+                    ),
+                    surface,
+                ));
+            }
+            for cell in preedit.cells() {
+                let run = TextRun {
+                    len: cell.text.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(cell.text.clone()),
+                    prepaint.font_size,
+                    &[run],
+                    None,
+                );
+                if let Err(error) = shaped.paint(
+                    position(cell.row, cell.column),
+                    line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                ) {
+                    eprintln!("ターミナルの変換中の文字の描画に失敗: {error}");
+                }
+            }
+            let clause_spans = preedit.clause_spans();
+            for (spans, thickness) in [(&preedit_spans, px(1.)), (&clause_spans, px(2.))] {
+                for span in spans {
+                    let start = position(span.row, span.column);
+                    window.paint_underline(
+                        point(start.x, start.y + prepaint.underline_offset),
+                        cell_width * (span.width as f32),
+                        &UnderlineStyle {
+                            thickness,
+                            color: Some(color),
+                            wavy: false,
+                        },
+                    );
+                }
+            }
+            if let Some((row, column)) = preedit.caret().filter(|_| prepaint.focused) {
+                window.paint_quad(fill(
+                    Bounds::new(position(row, column), size(px(2.), line_height)),
+                    theme.fg1,
+                ));
+            }
+        }
+
         let cursor_style = if prepaint.hovered_link.is_some() {
             CursorStyle::PointingHand
         } else {
@@ -555,7 +642,7 @@ impl Element for TerminalElement {
         };
         window.set_cursor_style(cursor_style, &prepaint.hitbox);
 
-        // ⑦ マウス（選択・リンク）。判定と状態は TerminalView が持ち、ここはこのフレームの座標を渡すだけ。
+        // ⑧ マウス（選択・リンク）。判定と状態は TerminalView が持ち、ここはこのフレームの座標を渡すだけ。
         {
             let terminal = self.terminal.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -591,7 +678,7 @@ impl Element for TerminalElement {
             });
         }
 
-        // ⑧ IME 入力ハンドラ（M13）: 日本語などの確定文字列を PTY へ流せるようにする。
+        // ⑨ IME 入力ハンドラ（M13）: 日本語などの確定文字列を PTY へ流せるようにする。
         window.handle_input(
             &self.terminal.read(cx).focus_handle,
             ElementInputHandler::new(bounds, self.terminal.clone()),

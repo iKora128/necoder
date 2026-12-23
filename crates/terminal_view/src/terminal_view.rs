@@ -5,6 +5,7 @@
 //!   `EventListener::send_event(Wakeup)`。
 //! - **idle 0%**: 出力時のみ Wakeup → pump（`cx.spawn`）→ `sync`（スナップショット + notify）。**タイマー無し**。
 //! - 通常キーは `on_key_down`、IME は `EntityInputHandler`。前編集は保持し、確定文字だけ PTY へ送る。
+//!   前編集は端末のカーソルの位置に重ねて描く（`preedit`）。
 //! - 公開 `alacritty_terminal` API と GPUI API を使った necoder 固有の実装。Zed の terminal code は取り込まない。
 
 mod appearance;
@@ -12,6 +13,7 @@ mod dock;
 mod element;
 mod keys;
 mod mouse;
+mod preedit;
 mod pty_guard;
 mod remote_pty;
 mod search;
@@ -72,6 +74,7 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba,
     ScrollWheelEvent, UTF16Selection, Window,
 };
+use preedit::{Preedit, PreeditSpan};
 use std::ops::Range;
 use theme_core::Theme;
 
@@ -956,7 +959,8 @@ impl TerminalView {
     /// `type:<文>` = 文をタイプして ⏎ / `select:<行>,<列>-<行>,<列>` = 表示座標で選択 /
     /// `find:<語>` = ⌘F を開いて語を入れる / `find-toggle:case|regex` = ⌘F バーの Aa / `.*` を押す /
     /// `find-mark:<文>` = 検索欄で `<文>` を変換中にする（IME の未確定）/ `find-confirm:<文>` = 変換を
-    /// `<文>` で確定する / `key:<キー>` = キーを 1 つ打つ（`shift-enter`）/ `menu:<x>,<y>` = 右クリック
+    /// `<文>` で確定する / `mark:<文>` と `confirm:<文>` = 同じことを端末でする（`mark:今日は[天気]が` の
+    /// `[ ]` は IME が選んでいる文節）/ `key:<キー>` = キーを 1 つ打つ（`shift-enter`）/ `menu:<x>,<y>` = 右クリック
     /// メニューを出す。
     #[cfg(debug_assertions)]
     #[doc(hidden)]
@@ -1036,6 +1040,21 @@ impl TerminalView {
                 }
                 self.refresh_search(true, cx);
             }
+            // 端末で変換中にする（空で取り消し）/ 確定する。IME が呼ぶのと同じ口を通す。
+            "mark" => {
+                let clause = argument.split_once('[').and_then(|(before, rest)| {
+                    let (clause, after) = rest.split_once(']')?;
+                    let start = before.encode_utf16().count();
+                    let end = start + clause.encode_utf16().count();
+                    Some((format!("{before}{clause}{after}"), start..end))
+                });
+                let (text, selection) = match clause {
+                    Some((text, selection)) => (text, Some(selection)),
+                    None => (argument.to_string(), None),
+                };
+                self.replace_and_mark_text_in_range(None, &text, selection, window, cx);
+            }
+            "confirm" => self.replace_text_in_range(None, argument, window, cx),
             // キーを 1 つ打つ（`shift-enter` など・実際の打鍵と同じ符号化を通す）。
             "key" => match gpui::Keystroke::parse(argument) {
                 Ok(keystroke) => {
@@ -1431,6 +1450,24 @@ impl TerminalView {
             drop(term);
             self.sync(cx);
         }
+    }
+
+    /// 変換中の文字の配置。描画と [`Self::bounds_for_range`] が同じ物を使う。変換中でなければ None。
+    fn preedit(&self) -> Option<Preedit> {
+        if self.marked_text.is_empty() {
+            return None;
+        }
+        let cursor = self.content.cursor?;
+        Some(Preedit::layout(
+            &self.marked_text,
+            self.marked_selection.clone(),
+            (
+                cursor.line.0 + self.content.display_offset as i32,
+                cursor.column.0,
+            ),
+            self.size.lines,
+            self.size.columns,
+        ))
     }
 
     /// スクロールバックを畳んで最下段（現在行）へ戻す。
@@ -2000,8 +2037,8 @@ fn wheel_lines(carry: f32, delta_y_pixels: f32, line_height: f32) -> (i32, f32) 
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
-/// IME 対応の最小実装（M13）: 確定文字列を PTY へ流す。変換中（marked）の
-/// インライン表示は持たない＝候補ウィンドウはシステム側で出る。確定時のみ書き込む。
+/// IME（M13）: 確定文字列だけを PTY へ流す。変換中（marked）の文字は PTY へ送らず、
+/// 描画（`element.rs` の前編集）がカーソルの位置に重ねて見せる。
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
         &mut self,
@@ -2072,18 +2109,25 @@ impl EntityInputHandler for TerminalView {
         self.marked_text = new_text.to_owned();
         let length = new_text.encode_utf16().count();
         self.marked_selection = new_selected_range_utf16.unwrap_or(length..length);
+        // 打鍵や確定と同じく、打ち始めたら現在行へ戻る（スクロールバックを見ている間はカーソルが
+        // 画面の外にあり、変換中の文字も見えない）。
+        if !self.marked_text.is_empty() {
+            self.scroll_to_bottom(cx);
+        }
         cx.notify();
     }
 
     fn bounds_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
+        range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // IME 候補ウィンドウの位置 = カーソルセルの位置。描いたフレームがあればその実寸、
-        // まだなら文字の大きさからの概算。
+        // 候補の窓や予測を出す位置。変換中は、問われた文字を描いている所（tanukey の薄字の予測は
+        // 前編集の末尾を空の範囲で問い、返した四角の右端に出す＝空の範囲は幅 0 で答える）。
+        // 変換前はカーソルのセル（打ち始めると現在行へ戻るので、スクロールの分は足さない）。
+        // 描いたフレームがあればその実寸、まだなら文字の大きさからの概算。
         let cursor = self.content.cursor?;
         let (cell_width, line_height) = match self.grid_frame {
             Some(frame) => (frame.cell_width, frame.line_height),
@@ -2092,12 +2136,23 @@ impl EntityInputHandler for TerminalView {
                 px(self.appearance.line_height()),
             ),
         };
+        let span = match self.preedit() {
+            Some(preedit) => preedit.span(range_utf16),
+            None => PreeditSpan {
+                row: cursor.line.0,
+                column: cursor.column.0,
+                width: 1,
+            },
+        };
         let origin = element_bounds.origin
             + point(
-                cell_width * (cursor.column.0 as f32),
-                line_height * (cursor.line.0 as f32),
+                cell_width * (span.column as f32),
+                line_height * (span.row as f32),
             );
-        Some(Bounds::new(origin, size(cell_width, line_height)))
+        Some(Bounds::new(
+            origin,
+            size(cell_width * (span.width as f32), line_height),
+        ))
     }
 
     fn character_index_for_point(
@@ -2153,8 +2208,15 @@ impl TerminalView {
             cx.on_focus(&focus_handle, window, |this, window, _cx| {
                 this.report_focus(window)
             }),
-            cx.on_blur(&focus_handle, window, |this, window, _cx| {
-                this.report_focus(window)
+            cx.on_blur(&focus_handle, window, |this, window, cx| {
+                this.report_focus(window);
+                // 変換中に別の欄へ移ったら、IME の続きはそちらの欄に届く。残しておくと、表示が
+                // 消えないうえ、戻った後の打鍵も変換中の扱いになって捨てられる。窓が後ろに回っただけ
+                // （フォーカスは端末のまま）なら残す。消すと、戻って押した確定の Enter が PTY へ
+                // 届いてしまう（#3 と同じ）。
+                if !this.focus_handle.is_focused(window) && !this.marked_text.is_empty() {
+                    this.unmark_text(window, cx);
+                }
             }),
             cx.observe_window_activation(window, |this, window, _cx| this.report_focus(window)),
         ];
@@ -3349,6 +3411,129 @@ mod ime_tests {
             assert!(terminal.written_input.borrow().is_empty());
             terminal.replace_and_mark_text_in_range(None, "", None, window, cx);
             assert_eq!(terminal.marked_text_range(window, cx), None);
+        });
+    }
+
+    /// 予測や候補の窓は前編集の問われた位置に出す（tanukey の薄字は末尾を問う）。
+    /// 修正前は範囲を見ずにカーソルのセルを返していたので、末尾を問われても頭に出ていた。
+    #[gpui::test]
+    fn ime_position_follows_the_composed_text(cx: &mut gpui::TestAppContext) {
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::new_test(Theme::dark(), cx));
+        terminal.update_in(cx, |terminal, window, cx| {
+            terminal.content.cursor = Some(AlacPoint::new(Line(3), Column(10)));
+            let element = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+            let caret = terminal
+                .bounds_for_range(0..0, element, window, cx)
+                .expect("カーソルの位置");
+            terminal.replace_and_mark_text_in_range(None, "にほんご", Some(4..4), window, cx);
+            let head = terminal
+                .bounds_for_range(0..0, element, window, cx)
+                .expect("前編集の頭");
+            let tail = terminal
+                .bounds_for_range(4..4, element, window, cx)
+                .expect("前編集の末尾");
+            assert_eq!(head.origin, caret.origin);
+            let cell = caret.size.width;
+            assert_eq!(tail.origin.x - head.origin.x, cell * 8.);
+            assert_eq!(tail.origin.y, head.origin.y);
+            // 空の範囲は文字の間の位置（幅があると、薄字との間に隙間が空く）。
+            assert_eq!(tail.size.width, px(0.));
+            let second = terminal
+                .bounds_for_range(1..2, element, window, cx)
+                .expect("2 文字目");
+            assert_eq!(second.origin.x - head.origin.x, cell * 2.);
+            assert_eq!(second.size.width, cell * 2.);
+        });
+    }
+
+    /// 右端で折り返し、画面の下へはみ出す分は全体を上へずらす（描画と同じ配置で位置を答える）。
+    #[gpui::test]
+    fn long_composition_wraps_inside_the_terminal(cx: &mut gpui::TestAppContext) {
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::new_test(Theme::dark(), cx));
+        terminal.update_in(cx, |terminal, window, cx| {
+            let (last_line, columns) = (terminal.size.lines - 1, terminal.size.columns);
+            terminal.content.cursor =
+                Some(AlacPoint::new(Line(last_line as i32), Column(columns - 2)));
+            let element = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+            let cursor = terminal
+                .bounds_for_range(0..0, element, window, cx)
+                .expect("カーソルの位置");
+            terminal.replace_and_mark_text_in_range(None, "日本", Some(2..2), window, cx);
+            let first = terminal
+                .bounds_for_range(0..1, element, window, cx)
+                .expect("1 文字目");
+            let second = terminal
+                .bounds_for_range(1..2, element, window, cx)
+                .expect("2 文字目");
+            assert_eq!(first.origin.x, cursor.origin.x);
+            assert_eq!(first.origin.y, cursor.origin.y - cursor.size.height);
+            assert_eq!(second.origin, point(px(0.), cursor.origin.y));
+        });
+    }
+
+    /// スクロールバックを見ている時に打ち始めたら、現在行へ戻る（戻らないと変換中の文字が見えない）。
+    #[gpui::test]
+    fn composing_returns_to_the_current_line(cx: &mut gpui::TestAppContext) {
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::new_test(Theme::dark(), cx));
+        terminal.update_in(cx, |terminal, window, cx| {
+            let output: String = (0..200).map(|index| format!("row {index}\r\n")).collect();
+            terminal.feed_output_for_test(output.as_bytes());
+            terminal.term.lock().scroll_display(Scroll::Delta(5));
+            terminal.sync(cx);
+            assert_eq!(terminal.content.display_offset, 5);
+            // 取り消し（空の前編集）では動かさない。
+            terminal.replace_and_mark_text_in_range(None, "", None, window, cx);
+            assert_eq!(terminal.content.display_offset, 5);
+            terminal.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            assert_eq!(terminal.content.display_offset, 0);
+            let caret = terminal.preedit().and_then(|preedit| preedit.caret());
+            assert!(caret.is_some(), "変換中の文字が画面の中にある");
+        });
+    }
+
+    /// 変換中に別の欄へ移ったら、端末の前編集は消す（残すと表示が消えず、戻った後の打鍵も捨てる）。
+    /// 窓が後ろに回っただけなら残す（IME は変換を続けていて、戻って確定する）。
+    #[gpui::test]
+    fn leaving_the_terminal_drops_the_composition(cx: &mut gpui::TestAppContext) {
+        // フォーカスの出入りの通知は次の描画で配られる。
+        fn draw(cx: &mut gpui::VisualTestContext) {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::new_test(Theme::dark(), cx));
+        cx.update(|window, _| window.activate_window());
+        draw(cx);
+        terminal.update_in(cx, |terminal, window, cx| {
+            window.focus(&terminal.focus_handle, cx);
+            terminal.replace_and_mark_text_in_range(None, "にほん", None, window, cx);
+        });
+        draw(cx);
+
+        cx.deactivate_window();
+        draw(cx);
+        terminal.update_in(cx, |terminal, window, cx| {
+            assert!(!window.is_window_active());
+            assert_eq!(terminal.marked_text_range(window, cx), Some(0..3));
+        });
+        cx.update(|window, _| window.activate_window());
+        draw(cx);
+
+        terminal.update_in(cx, |_terminal, window, _cx| window.blur());
+        draw(cx);
+        terminal.update_in(cx, |terminal, window, cx| {
+            assert_eq!(terminal.marked_text_range(window, cx), None);
+            assert!(terminal.written_input.borrow().is_empty());
+            // 戻ってからの打鍵は届く。
+            window.focus(&terminal.focus_handle, cx);
+            let enter = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            terminal.on_key_down(&enter, window, cx);
+            assert_eq!(&*terminal.written_input.borrow(), b"\r");
         });
     }
 }
