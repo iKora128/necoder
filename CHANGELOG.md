@@ -7,15 +7,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 
 ### Fixed
 
-- **Terminal: text you were composing with an input method was invisible**: with Japanese, Chinese or Korean input methods (including tanukey), nothing appeared in the terminal until you confirmed the text, so typing into Claude CLI's input box looked like it did nothing. The text being composed now shows at the cursor, underlined, and long text wraps at the right edge. Candidate windows and inline predictions line up with it. Starting to type while scrolled up returns to the bottom.
 - **Agents waiting for background work were stopped as unused**: when Claude finished its reply but was still waiting for a command it had left running in the background (a CI run, for example) or for a time it had scheduled itself to wake up, necoder stopped it after 15 minutes and nobody picked up the result. Such an agent now keeps running for up to 2 hours after its last activity, and what Claude does on its own after a reply counts as use. If necoder still stops one with work left, a line in the conversation says so. Agents that are not waiting for anything stop after the time you set, as before.
 
 ### 日本語
 
 ### 修正
 
-- **ターミナル: 変換中の文字が見えない**: 日本語・中国語・韓国語の入力メソッド（tanukey を含む）で打つと、確定するまでターミナルに何も出ず、Claude CLI の入力欄に打っても何も起きないように見えていました。変換中の文字がカーソルの位置に下線つきで見えるようになり、長い文は右端で折り返します。候補の窓や予測の位置も揃います。過去の出力を遡って見ている時に打ち始めると、一番下へ戻ります。
 - **バックグラウンドの作業を待っているエージェントが自動停止する**: Claude が、バックグラウンドで動かしたコマンド（CI の終了待ちなど）や自分で予約した時刻を待ったまま返事を終えると、necoder が使っていないエージェントとみなして 15 分で止め、続きをする者がいなくなっていました。最後に動いてから 2 時間までは止めないようにし、返事の後に Claude が自分から動いた分も「使った」に数えるようにしました。それでも作業が残ったまま止めた時は、会話に 1 行出ます。何も待っていないエージェントは、これまでどおり設定した時間で止まります。
+
+## [0.1.45] - 2026-12-24
+
+Text you are composing with an input method now shows in the terminal, so typing Japanese into Claude CLI works as you would expect.
+
+### Fixed
+
+- **Terminal: text you were composing with an input method was invisible**: with Japanese, Chinese or Korean input methods (including tanukey), nothing appeared in the terminal until you confirmed the text, so typing into Claude CLI's input box looked like it did nothing. The text being composed now shows at the cursor, underlined, and long text wraps at the right edge. Candidate windows and inline predictions line up with it. Starting to type while scrolled up returns to the bottom.
+
+### 日本語
+
+入力メソッドで変換中の文字がターミナルに見えるようになり、Claude CLI に日本語を打てるようになりました。
+
+### 修正
+
+- **ターミナル: 変換中の文字が見えない**: 日本語・中国語・韓国語の入力メソッド（tanukey を含む）で打つと、確定するまでターミナルに何も出ず、Claude CLI の入力欄に打っても何も起きないように見えていました。変換中の文字がカーソルの位置に下線つきで見えるようになり、長い文は右端で折り返します。候補の窓や予測の位置も揃います。過去の出力を遡って見ている時に打ち始めると、一番下へ戻ります。
 
 ## [0.1.44] - 2026-12-23
 
