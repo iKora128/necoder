@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **What Claude wrote on its own after a reply was missing after a restart**: when a background command finished and Claude carried on without a new message from you, necoder did not save that text until the reply to your next message ended. If you quit before that, the text was gone from the conversation the next time you opened necoder. It is now saved as soon as Claude finishes writing it.
 - **Quitting gave no warning while Claude waited for background work**: once Claude had finished its reply, ⌘Q and closing the window went ahead without asking, even if Claude was still waiting for a background command or a scheduled time, or was carrying on by itself. All of that was lost. The confirmation now counts these agents too.
 - **No notice when Claude finished something on its own**: when a background command ended and Claude carried on without a new message from you, nothing told you it was done. You now get the same sound, toast, system notification and unread mark as at the end of a reply. When Claude only checks and finds the work still running, it stays quiet.
+- **The computer could go to sleep while Claude waited for background work**: "Keep awake while agents work" only counted an agent while it was replying to you. Once Claude had finished its reply, the computer could sleep even though Claude was waiting for a background command or a scheduled time, or was carrying on by itself, and the work stopped there. Replies in Chat were not counted either. necoder now keeps the computer awake in all of these cases. Waiting counts for up to 2 hours after Claude's last activity, and only while the computer is plugged in. Schedules that repeat are not counted, and the computer can sleep again about a minute after the work ends.
 
 ### 日本語
 
@@ -20,6 +21,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · [Semantic Versioning]
 - **返事の後に Claude が自分から書いた続きが、再起動すると消える**: バックグラウンドのコマンドが終わって Claude が自分から書いた続きは、次に送ったメッセージへの返事が終わるまで保存されていませんでした。その前に necoder を終了すると、次に開いた時に会話から消えていました。Claude が書き終えた時点で保存するようにしました。
 - **Claude がバックグラウンドの作業を待っていても、確認なしで終了する**: Claude の返事が終わっていると、バックグラウンドのコマンドや予約した時刻を待っていても、自分から続きを進めていても、⌘Q やウィンドウを閉じる操作で確認が出ず、途中の作業が失われていました。終了時の確認で、こうしたエージェントも数えるようにしました。
 - **Claude が自分から進めた作業が終わっても、知らせが出ない**: バックグラウンドのコマンドが終わって Claude が自分から続きを進めた時は、終わっても何も知らせていませんでした。返事の終わりと同じように、音・トースト・OS の通知・未確認の印で知らせます。様子を見に行って、まだ終わっていなかった時は知らせません。
+- **Claude がバックグラウンドの作業を待っている間に、コンピュータがスリープする**: 「作業中はスリープさせない」が数えていたのは、送ったメッセージへの返事の途中だけでした。返事が終わると、バックグラウンドのコマンドや予約した時刻を待っていても、自分から続きを進めていても、放っておくとスリープして作業が止まっていました。Chat の返事も数えていませんでした。どの場合もスリープさせないようにしました。待っている間は、最後に動いてから 2 時間まで、電源につないでいる時だけです。繰り返す予約は数えません。作業が終わると、1 分ほどで元に戻ります。
 
 ## [0.1.45] - 2026-12-24
 
