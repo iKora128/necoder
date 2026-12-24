@@ -1324,7 +1324,7 @@ struct Thread {
     pending_permission: Option<PendingPermission>,
     /// 回答待ちの Elicitation（選択肢付き質問。あれば composer 上部にカードを出す・単一選択のみ）。
     pending_elicitation: Option<PendingElicitation>,
-    /// 永続化済みの entries 数（TurnEnded 時にここから先を DB へ追記・M12-1）。
+    /// 永続化済みの entries 数（ターンの終わりなどに、ここから先を DB へ追記・M12-1）。
     persisted_entries: usize,
     /// このスレッドが（承認済み編集で）触ったファイル（色リンク・M12-4）。
     touched_files: Vec<std::path::PathBuf>,
@@ -1463,6 +1463,12 @@ impl Thread {
     /// 再起動直後（送信路は初回送信まで無い）に消えていた。
     pub(crate) fn can_compact(&self) -> bool {
         self.command_tx.is_some() || self.acp_session_id.is_some()
+    }
+
+    /// 一度は保存した会話に、まだ DB へ書いていない続きがあるか。一度も保存していないスレッド（送る前に
+    /// 知らせの行だけが載った白紙）は数えない＝送っていない会話を履歴に出さない。
+    fn has_unsaved_entries(&self) -> bool {
+        self.persisted_entries > 0 && self.entries.len() > self.persisted_entries
     }
 
     /// 現在の状態（herdr の 5 状態マップ・#）。Blocked（承認待ち）は Working（実行中）より優先で、
@@ -3468,7 +3474,9 @@ PYEOF"#;
         cx.notify();
     }
 
-    /// 未永続の entries を DB へ追記し、スレッドのメタを upsert する（TurnEnded / 送信時・M12-1）。
+    /// 未永続の entries を DB へ追記し、スレッドのメタを upsert する（ターンの終わり・送信・エージェントが
+    /// 自分から動いた走りの終わり・止める時・M12-1）。書いた本文にはもう足せないので、書いている途中では
+    /// 呼ばない。
     fn persist_thread(&mut self, thread_index: usize) {
         let Some(storage) = self.storage.clone() else {
             return;
@@ -8647,6 +8655,9 @@ PYEOF"#;
                         | AgentEvent::PermissionRequest { .. }
                         | AgentEvent::ElicitationRequest { .. }
                 ));
+        // ターンの外で「いまは走っていない」と知らせてきた＝自分から動いて書いた本文は出そろっている。
+        let quiet_outside_turn =
+            !thread.running && matches!(&event, AgentEvent::BackgroundWork(work) if !work.running);
         // 完了音・バンザイは**正常完了時のみ**（中断＝拒否/キャンセルや失敗では祝わない）。
         let turn_succeeded = matches!(
             event,
@@ -9502,6 +9513,16 @@ PYEOF"#;
             if background_changed || self.idle_sweep.is_none() {
                 self.schedule_idle_agent_sweep(cx);
             }
+        }
+        // 自分から動いて書いた本文は、出そろったところで DB へ書く。次のターンの終わりを待つと、その前に
+        // necoder を終えた時に会話から消える。
+        if quiet_outside_turn
+            && self
+                .threads
+                .get(thread_index)
+                .is_some_and(Thread::has_unsaved_entries)
+        {
+            self.persist_thread(thread_index);
         }
         if permission_waiting {
             self.sync_running_registry(cx); // Blocked をレール/フッター/⌘O のロールアップへ即時反映
@@ -21765,6 +21786,117 @@ PYEOF"#;
         assert_eq!(saved, vec!["最初の答えの続き", "待機中の報告"]);
         let _ = std::fs::remove_file(settings_path);
         let _ = std::fs::remove_file(db_path);
+    }
+
+    /// 返事の後にエージェントが自分から動いて書いた本文は、その走りが終わった時に保存する（ターンの
+    /// 終わりは来ない）。保存しないと、次に送る前に necoder を終えた時に会話から消える。書いている途中や
+    /// ターンの途中では保存しない（途切れた本文を DB に残さない）。
+    #[gpui::test]
+    fn text_written_outside_a_turn_is_saved_when_the_agent_goes_quiet(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use acp_client::background::BackgroundWork;
+        let settings_path = init_test_settings(cx, "own-work-saved");
+        let db_path = std::env::temp_dir().join(format!(
+            "necoder_agent_own_work_saved_{}_{}.db",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let storage = storage::Storage::open(&db_path).expect("DB を開ける");
+        let saved = |thread_id: &str| -> Vec<String> {
+            storage
+                .load_recent_turns(thread_id, 10)
+                .expect("turns を読める")
+                .into_iter()
+                .map(|(_, content)| content)
+                .collect()
+        };
+        let work = |running: bool, tasks: usize| {
+            AgentEvent::BackgroundWork(BackgroundWork {
+                running,
+                tasks,
+                wakeups: Vec::new(),
+            })
+        };
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_storage(storage.clone(), cx);
+            let active = panel.active;
+            let thread_id = panel.threads[active].id.clone();
+            let end_turn = |panel: &mut AgentPanel, cx: &mut Context<AgentPanel>| {
+                panel.on_event(
+                    active,
+                    AgentEvent::TurnEnded {
+                        reason: TurnEnd::Completed,
+                    },
+                    cx,
+                );
+            };
+            panel.on_event(active, AgentEvent::TurnStarted, cx);
+            panel.on_event(active, AgentEvent::AgentChunk("CI を待ちます。".into()), cx);
+            end_turn(panel, cx);
+            assert_eq!(saved(&thread_id), vec!["CI を待ちます。"]);
+
+            // 裏のコマンドが終わり、自分から動き直す。
+            panel.on_event(active, work(true, 0), cx);
+            panel.on_event(active, AgentEvent::AgentChunk("CI が通".into()), cx);
+            panel.on_event(active, work(true, 1), cx);
+            assert_eq!(
+                saved(&thread_id),
+                vec!["CI を待ちます。"],
+                "書いている途中の本文は保存しない"
+            );
+            panel.on_event(active, AgentEvent::AgentChunk("りました。".into()), cx);
+            panel.on_event(active, work(false, 1), cx);
+            assert_eq!(
+                saved(&thread_id),
+                vec!["CI を待ちます。", "CI が通りました。"],
+                "走りが終わったら、出そろった本文を保存する"
+            );
+
+            // もう一度動き直した分は、前の本文に足さずに次の行として残る。
+            panel.on_event(active, work(true, 0), cx);
+            panel.on_event(active, AgentEvent::AgentChunk("公開しました。".into()), cx);
+            panel.on_event(active, work(false, 0), cx);
+            assert_eq!(saved(&thread_id).len(), 3);
+
+            // ターンの本文は、これまでどおりターンの終わりに 1 度だけ書く（走っている印は先に落ちる）。
+            panel.on_event(active, AgentEvent::TurnStarted, cx);
+            panel.on_event(active, work(true, 0), cx);
+            panel.on_event(
+                active,
+                AgentEvent::AgentChunk("どういたしまして。".into()),
+                cx,
+            );
+            panel.on_event(active, work(false, 0), cx);
+            assert_eq!(saved(&thread_id).len(), 3);
+            end_turn(panel, cx);
+        });
+
+        // 再起動 = 同じ DB を別のパネルが読み直す。
+        let restarted = cx.new(|cx| AgentPanel::new(Theme::dark(), cx));
+        restarted.update(cx, |panel, cx| {
+            panel.set_storage(storage.clone(), cx);
+            let texts: Vec<&str> = panel.threads[panel.active]
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Agent(text) => Some(text.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts,
+                vec![
+                    "CI を待ちます。",
+                    "CI が通りました。",
+                    "公開しました。",
+                    "どういたしまして。",
+                ]
+            );
+        });
+        std::fs::remove_file(settings_path).ok();
+        std::fs::remove_file(db_path).ok();
     }
 
     /// O11: ターンのトークンとコスト（会話の累計の差分）を台帳へ書き、レート制限はエージェントごとの

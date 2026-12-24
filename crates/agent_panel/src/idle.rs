@@ -216,7 +216,7 @@ impl AgentPanel {
     ) -> usize {
         let now = now_unix_ms();
         let mut stopped = Vec::new();
-        let mut interrupted = Vec::new();
+        let mut unsaved = Vec::new();
         for (index, thread) in self.threads.iter_mut().enumerate() {
             if !Self::can_stop_agent_of(thread) || !stop(thread) {
                 continue;
@@ -232,7 +232,11 @@ impl AgentPanel {
                     .push(Entry::Notice(SharedString::from(i18n::t!(
                         "agent.idle_stop_divider"
                     ))));
-                interrupted.push(index);
+            }
+            // 止めたら本文はもう届かない。まだ DB に無い分（上の区切りと、動いているかを知らせてこない
+            // エージェントがターンの後に書いた分）を書く。
+            if thread.has_unsaved_entries() {
+                unsaved.push(index);
             }
             // 次に打ち始めたら、また起こし直してよい。
             self.typing_woken.remove(&thread.id);
@@ -240,7 +244,7 @@ impl AgentPanel {
         if stopped.is_empty() {
             return 0;
         }
-        for index in interrupted {
+        for index in unsaved {
             self.persist_thread(index);
         }
         for index in &stopped {
@@ -621,6 +625,61 @@ mod tests {
             );
         });
         std::fs::remove_file(settings_path).ok();
+    }
+
+    /// 止める時に、まだ DB に無い本文と区切りを書く。動いているかを知らせてこないエージェントが
+    /// ターンの後に書いた分は、ここが最後の機会になる。一度も送っていないスレッドは、知らせの行が
+    /// 載っていても書かない（送っていない会話が履歴に出る）。
+    #[gpui::test]
+    fn stopping_saves_what_is_not_in_the_database_yet(cx: &mut gpui::TestAppContext) {
+        let settings_path = settings_for_test(cx, "save-on-stop");
+        let db_path = settings_path.with_extension("db");
+        let storage = storage::Storage::open(&db_path).expect("DB を開ける");
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_storage(storage.clone(), cx);
+            let long_ago = now_unix_ms() - 60 * 60_000;
+            let mut wrote_later = live_thread("wrote-later", 0);
+            wrote_later.entries = vec![Entry::Agent("返事".into())];
+            let mut far_wakeup = live_thread("far-wakeup", long_ago);
+            far_wakeup.entries = vec![Entry::Agent("明日の朝に確認します".into())];
+            far_wakeup.background =
+                background(0, vec![wakeup(now_unix_ms() + 9 * 60 * 60_000, true)]);
+            let mut never_sent = live_thread("never-sent", long_ago);
+            never_sent.entries = vec![Entry::Agent("MCP サーバを渡せませんでした".into())];
+            let ids = [&wrote_later, &far_wakeup, &never_sent].map(|thread| thread.id.clone());
+            panel.threads = vec![wrote_later, far_wakeup, never_sent];
+            panel.active = 0;
+            panel.persist_thread(0);
+            panel.persist_thread(1);
+            panel.on_event(0, AgentEvent::AgentChunk("遅れて届いた続き".into()), cx);
+            panel.threads[0].last_active_at_ms = long_ago;
+
+            assert_eq!(panel.stop_idle_agents(cx), 3);
+            let saved = |id: &str| -> Vec<(String, String)> {
+                storage.load_recent_turns(id, 10).expect("turns を読める")
+            };
+            let row = |role: &str, content: &str| (role.to_string(), content.to_string());
+            assert_eq!(
+                saved(&ids[0]),
+                vec![row("agent", "返事"), row("agent", "遅れて届いた続き")]
+            );
+            assert_eq!(
+                saved(&ids[1]),
+                vec![
+                    row("agent", "明日の朝に確認します"),
+                    row("notice", &i18n::t!("agent.idle_stop_divider")),
+                ]
+            );
+            assert!(saved(&ids[2]).is_empty());
+            let listed = storage.load_threads().expect("threads を読める");
+            assert!(
+                !listed.iter().any(|(id, ..)| *id == ids[2]),
+                "送っていないスレッドは履歴に出さない"
+            );
+        });
+        std::fs::remove_file(settings_path).ok();
+        std::fs::remove_file(db_path).ok();
     }
 
     /// 「今止める」（リソースの画面・休ませる）も、裏の作業を待っているエージェントは残す。
