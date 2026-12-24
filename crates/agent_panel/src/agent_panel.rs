@@ -27,6 +27,7 @@ use acp_client::{
 };
 mod attention;
 mod auto_prompt;
+mod background_work;
 mod chat;
 mod history;
 mod idle;
@@ -40,6 +41,7 @@ pub mod sound;
 pub mod usage;
 
 pub use attention::{thread_state_layers, wants_attention, AttentionCounts, StateEdge};
+pub use background_work::UnfinishedWork;
 
 /// 画面に出ているスレッドを「見た」とするまでの時間（素通りでは未確認を消さない）。
 const VIEW_DWELL: std::time::Duration = std::time::Duration::from_millis(700);
@@ -917,7 +919,8 @@ pub enum PanelEvent {
         thread: SharedString,
         color: Hsla,
     },
-    /// ターン完了（summary = 触ったファイル数・経過秒 / digest = 最後の発言の末尾・P1）。
+    /// ターン完了（summary = 触ったファイル数・経過秒 / digest = 最後の発言の末尾・P1）。返事の後に
+    /// エージェントが自分から動いた分の終わりも、知らせる物はこれで来る（`background_work.rs`）。
     /// `thread_id` はスレッドの永続 id（OS 通知の置き換えの鍵と、押した時の行き先・O12）。
     TurnEnded {
         thread: SharedString,
@@ -931,6 +934,9 @@ pub enum PanelEvent {
         outcome: TurnOutcome,
         /// エージェント別ミュート中（P2）: workspace はトーストを出さない（ニュースには載せる）。
         muted: bool,
+        /// 送った文への返事ではなく、エージェントが自分から動いた分の終わり。始まりの `TurnStarted` は
+        /// 来ないので、受け手は、その間に人が先へ進めた物（統合した Task など）を戻さない。
+        unprompted: bool,
     },
     TurnFailed {
         thread: SharedString,
@@ -1409,6 +1415,8 @@ struct Thread {
     /// ターンの外で続いている仕事（`AgentEvent::BackgroundWork` の最新の全量）。残っている間は
     /// エージェントを自動で止めない（`idle.rs`）。プロセスの状態なので保存しない。
     background: acp_client::background::BackgroundWork,
+    /// ターンの外で自分から動いた走りの控え（終わりを知らせるかの判断・`background_work.rs`）。
+    own_runs: background_work::OwnRuns,
     /// ターンのトークンとコストの数え方（O11）。ターンが終わるたびに台帳 `turn_usage` へ書く。
     usage: usage::CostMeter,
     /// 今のセッションの使用量の鍵（R08）。セッションを立てた時の宛先と設定（`agent_servers.<id>.env`）で
@@ -1469,6 +1477,25 @@ impl Thread {
     /// 知らせの行だけが載った白紙）は数えない＝送っていない会話を履歴に出さない。
     fn has_unsaved_entries(&self) -> bool {
         self.persisted_entries > 0 && self.entries.len() > self.persisted_entries
+    }
+
+    /// 返事（か、自分から動いた走り）の終わりを画面の状態へ写す。`seen` = 目の前で終わった。
+    fn mark_finished(&mut self, end: TurnEnd, seen: bool) {
+        // 見ていないスレッドは「未確認」を灯す（見るまで残す）。開いたままのタブでも、裏のプロジェクト・
+        // 隠したパネル・別の窓なら見ていない。今見ているスレッドだけ即 Idle へ。
+        if !seen {
+            self.done = Some(end);
+            self.done_at = Some(std::time::Instant::now());
+        }
+        // 遷移スナップショット（P1 素材②）: Done = 最後の発言の末尾 1〜2 文。
+        // 本文の無いターン（ツールのみ等）は直前の digest を保つ。
+        let tail = self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Agent(text) => digest_tail(text),
+            _ => None,
+        });
+        if tail.is_some() {
+            self.digest = tail;
+        }
     }
 
     /// 現在の状態（herdr の 5 状態マップ・#）。Blocked（承認待ち）は Working（実行中）より優先で、
@@ -1548,6 +1575,7 @@ impl Thread {
             session_resumable: false,
             last_active_at_ms: 0,
             background: Default::default(),
+            own_runs: Default::default(),
             usage: usage::CostMeter::default(),
             usage_key: None,
             stock_key: None,
@@ -6385,6 +6413,29 @@ PYEOF"#;
         answers
     }
 
+    /// 開発用: アクティブスレッドのエージェントから、ターンの外で続いている仕事の知らせが届いたことにする
+    /// （workspace の終了の確認のテスト）。実際の `BackgroundWork` と同じ `on_event` を通す。エージェントは
+    /// 起こさず、動いている印として、受け手のいない送信路だけを持たせる。
+    pub fn debug_report_background_work(
+        &mut self,
+        running: bool,
+        tasks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(thread) = self.threads.get_mut(self.active) {
+            thread.command_tx.get_or_insert_with(|| mpsc::unbounded().0);
+        }
+        self.on_event(
+            self.active,
+            AgentEvent::BackgroundWork(acp_client::background::BackgroundWork {
+                running,
+                tasks,
+                wakeups: Vec::new(),
+            }),
+            cx,
+        );
+    }
+
     pub fn debug_set_activities(&mut self, cx: &mut Context<Self>) {
         for (index, thread) in self.threads.iter_mut().enumerate() {
             thread.running = false;
@@ -8658,6 +8709,17 @@ PYEOF"#;
         // ターンの外で「いまは走っていない」と知らせてきた＝自分から動いて書いた本文は出そろっている。
         let quiet_outside_turn =
             !thread.running && matches!(&event, AgentEvent::BackgroundWork(work) if !work.running);
+        // 自分から動いた走りが終わり、返事の終わりと同じに知らせる時は、その長さ（`background_work.rs`）。
+        let own_run_ended = if thread.running {
+            None
+        } else {
+            thread.own_runs.observe(&event, now_unix_ms())
+        };
+        if turn_finished {
+            thread
+                .own_runs
+                .turn_ended(&thread.background, now_unix_ms());
+        }
         // 完了音・バンザイは**正常完了時のみ**（中断＝拒否/キャンセルや失敗では祝わない）。
         let turn_succeeded = matches!(
             event,
@@ -8703,6 +8765,7 @@ PYEOF"#;
                 thread.last_active_at_ms = now_unix_ms();
                 // 前のプロセスの裏の作業は、プロセスと一緒に終わっている。
                 thread.background = Default::default();
+                thread.own_runs = Default::default();
                 // 引き継げたか/引き継げなかったかの一言。前回 id が無い新規スレッドは黙って始める。
                 // 先張りだけで畳まれた白紙のスレッドも id を持つが、失う会話が無いので何も言わない。
                 let had_previous = thread.acp_session_id.is_some() && !thread.entries.is_empty();
@@ -8957,7 +9020,14 @@ PYEOF"#;
             }
             // ターンに使ったトークン（O11）。TurnEnded でコストと一緒に台帳へ書く。
             AgentEvent::TurnUsage(tokens) => thread.usage.observe_tokens(tokens),
-            AgentEvent::BackgroundWork(work) => thread.background = work,
+            AgentEvent::BackgroundWork(work) => {
+                thread.background = work;
+                if own_run_ended.is_some() {
+                    let seen = thread_index == active && panel_visibly_active;
+                    thread.mark_finished(TurnEnd::Completed, seen);
+                    celebrate_now = thread_index == active;
+                }
+            }
             AgentEvent::Modes { modes, current } => {
                 thread.available_modes = modes
                     .into_iter()
@@ -9302,22 +9372,8 @@ PYEOF"#;
                 // （thread 借用中なので index 経由で後段に回す）
                 thread.running = false;
                 thread.pending_permission = None; // 念のため（通常は応答時に消える）
-                                                  // 見ていないスレッドは「未確認」を灯す（見るまで残す）。
-                                                  // 開いたままのタブでも、裏のプロジェクト・隠したパネル・
-                                                  // 別の窓なら見ていない。今見ているスレッドだけ即 Idle へ。
-                if thread_index != active || !panel_visibly_active {
-                    thread.done = Some(reason);
-                    thread.done_at = Some(std::time::Instant::now());
-                }
-                // 遷移スナップショット（P1 素材②）: Done = 最後の発言の末尾 1〜2 文。
-                // 本文の無いターン（ツールのみ等）は直前の digest を保つ。
-                let tail = thread.entries.iter().rev().find_map(|entry| match entry {
-                    Entry::Agent(text) => digest_tail(text),
-                    _ => None,
-                });
-                if tail.is_some() {
-                    thread.digest = tail;
-                }
+                let seen = thread_index == active && panel_visibly_active;
+                thread.mark_finished(reason, seen);
                 // アクティブスレッドの**正常完了**でマスコットがバンザイ（数秒だけ）。中断/失敗では祝わない。
                 celebrate_now = thread_index == active && reason == TurnEnd::Completed;
             }
@@ -9448,20 +9504,23 @@ PYEOF"#;
                 tool: SharedString::from(tool),
             });
         }
-        if turn_finished {
+        let finished = turn_finished || own_run_ended.is_some();
+        if finished {
             // 完了音（設定 on・成功時のみ）。
-            if turn_succeeded {
+            if turn_succeeded || own_run_ended.is_some() {
                 self.ring_done(thread_index, cx);
             }
             self.sync_running_registry(cx); // 実行中 → 完了をダッシュボードへ（M12-12）
             self.persist_thread(thread_index); // turn 確定分を DB へ（M12-1）
-            self.record_turn_usage(thread_index, cx); // トークンとコストを台帳へ（O11）
-            self.maybe_auto_name(thread_index, cx); // 初回ターン後、既定名なら AI がタイトルを付ける（#6）
+            if turn_finished {
+                self.record_turn_usage(thread_index, cx); // トークンとコストを台帳へ（O11）
+                self.maybe_auto_name(thread_index, cx); // 初回ターン後、既定名なら AI がタイトルを付ける（#6）
+            }
             self.maybe_tier2_summary(thread_index, cx); // ✳ 1 行要約（P4・Done/Failed 遷移のみ）
             if let Some(thread) = self.threads.get(thread_index) {
-                let elapsed = thread
-                    .turn_started_at
-                    .map(|at| human_elapsed(at.elapsed().as_secs()))
+                let elapsed = own_run_ended
+                    .or_else(|| thread.turn_started_at.map(|at| at.elapsed()))
+                    .map(|elapsed| human_elapsed(elapsed.as_secs()))
                     .unwrap_or_default();
                 // 窓の中のトーストの文。終わり方で言い分ける（起動に失敗したのに「完了」と出していた。
                 // OS 通知の方は元から `AgentAlert::from_outcome` で分けている）。
@@ -9487,10 +9546,11 @@ PYEOF"#;
                     digest: thread.digest.clone(),
                     outcome: turn_outcome,
                     muted: thread.muted,
+                    unprompted: own_run_ended.is_some(),
                 });
             }
         }
-        if turn_finished {
+        if finished {
             self.preview_exists.borrow_mut().clear();
             self.refresh_chat_rows(cx);
             self.refresh_transcript_search(cx); // 会話が伸びた＝一致も数え直す
@@ -9523,6 +9583,11 @@ PYEOF"#;
                 .is_some_and(Thread::has_unsaved_entries)
         {
             self.persist_thread(thread_index);
+        }
+        if permission_waiting || elicitation_waiting {
+            if let Some(thread) = self.threads.get_mut(thread_index) {
+                thread.own_runs.asked_a_person();
+            }
         }
         if permission_waiting {
             self.sync_running_registry(cx); // Blocked をレール/フッター/⌘O のロールアップへ即時反映
@@ -15761,6 +15826,7 @@ fn seed_threads() -> Vec<Thread> {
         session_resumable: false,
         last_active_at_ms: 0,
         background: Default::default(),
+        own_runs: Default::default(),
         usage: usage::CostMeter::default(),
         usage_key: None,
         stock_key: None,

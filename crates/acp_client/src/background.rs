@@ -43,15 +43,20 @@ pub struct Wakeup {
 }
 
 impl BackgroundWork {
-    /// まだ終わっていない仕事があるか（エージェントを止めると失われる物があるか）。時刻を過ぎた
-    /// 1 回きりの予約は、もう起きた物として数えない。
+    /// まだ終わっていない仕事があるか（エージェントを止めると失われる物があるか）。
     pub fn is_pending(&self, now_ms: i64) -> bool {
-        self.running
-            || self.tasks > 0
-            || self
-                .wakeups
-                .iter()
-                .any(|wakeup| wakeup.repeats || wakeup.at_ms > now_ms)
+        self.running || self.waiting_count(now_ms) > 0
+    }
+
+    /// 待っている物の数（裏で動いている物と、これから来る起床）。時刻を過ぎた 1 回きりの予約は、もう
+    /// 起きた物として数えない。
+    pub fn waiting_count(&self, now_ms: i64) -> usize {
+        let wakeups = self
+            .wakeups
+            .iter()
+            .filter(|wakeup| wakeup.repeats || wakeup.at_ms > now_ms)
+            .count();
+        self.tasks + wakeups
     }
 
     /// 中継された SDK のメッセージを反映する（関係の無いメッセージは読み飛ばす）。

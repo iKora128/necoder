@@ -285,6 +285,7 @@ impl Workspace {
                 digest,
                 outcome,
                 muted,
+                unprompted: _,
             } => {
                 // 見えている会話が終わったことは画面で分かる。別のモードに居る時だけ知らせる。
                 if !self.chat_mode() && !muted {

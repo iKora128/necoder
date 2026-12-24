@@ -713,6 +713,7 @@ quit_confirm:
   title: Work is still running
   working: "Agents running: %{n}"
   waiting: "Agents waiting for your approval or answer: %{n}"
+  background: "Agents waiting for background or scheduled tasks: %{n}"
   terminals: "Terminals with a running process: %{n}"
   detail_quit_hide: Quitting stops all of this. Hide necoder instead and it keeps running; click the Dock icon to come back.
   detail_quit_minimize: Quitting stops all of this. Minimize instead and it keeps running.
