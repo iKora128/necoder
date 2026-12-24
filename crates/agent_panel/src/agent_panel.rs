@@ -41,7 +41,7 @@ pub mod sound;
 pub mod usage;
 
 pub use attention::{thread_state_layers, wants_attention, AttentionCounts, StateEdge};
-pub use background_work::UnfinishedWork;
+pub use background_work::{AwakeNeed, UnfinishedWork};
 
 /// 画面に出ているスレッドを「見た」とするまでの時間（素通りでは未確認を消さない）。
 const VIEW_DWELL: std::time::Duration = std::time::Duration::from_millis(700);
@@ -3781,7 +3781,12 @@ PYEOF"#;
 
     /// 実行中スレッド台帳（Global・全窓横断）へ自窓の状態を書く（⌘O ダッシュボード用・M12-12）。
     /// 各パネルの行を保持してから root ごとにまとめる。他の ACP の状態を上書きしない。
+    ///
+    /// 台帳を見ている側（Dock バッジ・スリープの抑止）は、変わった知らせを受けてからパネルを読みに来る。
+    /// 宛先のフォルダを持たないパネル（Chat）は行を載せないが、変わったことは同じように知らせる。
     fn sync_running_registry(&self, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        let registry = cx.default_global::<RunningRegistry>();
         let Some(root) = self.dest_cwd.clone() else {
             return;
         };
@@ -3790,8 +3795,6 @@ PYEOF"#;
             .iter()
             .map(|thread| (thread.name.clone(), thread.color, thread.activity()))
             .collect();
-        let id = cx.entity_id();
-        let registry = cx.default_global::<RunningRegistry>();
         registry.1.insert(id, (root, rows));
         registry.rebuild();
     }
@@ -9572,6 +9575,10 @@ PYEOF"#;
             // うちは仕掛け直さない（来た時にまだ早ければ、見回りが自分で次を決める）。
             if background_changed || self.idle_sweep.is_none() {
                 self.schedule_idle_agent_sweep(cx);
+            }
+            // 画面の状態は「待機中」のまま変わらなくても、コンピュータを寝かせない訳（`awake_need`）は変わる。
+            if background_changed {
+                self.sync_running_registry(cx);
             }
         }
         // 自分から動いて書いた本文は、出そろったところで DB へ書く。次のターンの終わりを待つと、その前に

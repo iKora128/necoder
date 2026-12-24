@@ -1,11 +1,16 @@
-//! background_work — **ターンの外で続いている仕事**を、終了の確認と完了の知らせに数える。
+//! background_work — **ターンの外で続いている仕事**を、終了の確認・スリープの抑止・完了の知らせに数える。
 //!
 //! Claude は返事を終えた後も、裏のコマンドの結果や予約した時刻を待ち、送信を待たずに自分から動き直す。
-//! 画面では「待機中」のままなので、放っておくと ⌘Q で確認なしに止まり、続きを書き終えても誰も気づかない。
-//! 何が残っているかは `AgentEvent::BackgroundWork`（`acp_client::background`）で届く。
+//! 画面では「待機中」のままなので、放っておくと ⌘Q で確認なしに止まり、コンピュータごと寝てしまい、
+//! 続きを書き終えても誰も気づかない。何が残っているかは `AgentEvent::BackgroundWork`
+//! （`acp_client::background`）で届く。
 //!
 //! **終了の確認**（[`UnfinishedWork`]・`quit_guard.rs`）: 止めると失われる仕事を、1 スレッドに 1 つ返す。
-//! `Thread::activity` は画面に出す状態なので変えない（タブ・レール・スリープ抑止なども読んでいる）。
+//! `Thread::activity` は画面に出す状態なので変えない（タブ・レール・Dock バッジなども読んでいる）。
+//!
+//! **スリープの抑止**（[`AwakeNeed`]・`keep_awake.rs`）: 終了の確認は人が目の前にいる時に聞くので、残って
+//! いる物を全部数える。こちらは誰も見ていない間も効き続けるので、放っておいても終わる物だけを数える:
+//! 人の答えを待つだけのスレッド、繰り返す予約、自動停止と同じ上限（`idle.rs`）を過ぎた待ちは入れない。
 //!
 //! **完了の知らせ**（[`OwnRuns`]）: 自分から動いた分に `TurnEnded` は来ない。代わりに、`running` がターンの
 //! 外で立ってから下りるまでを 1 回の走りとして追う（下りた時には本文が出そろっている）。走るたびには
@@ -31,6 +36,15 @@ pub enum UnfinishedWork {
     WaitingForBackground,
 }
 
+/// コンピュータを寝かせないでほしい訳（後ろほど強い）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AwakeNeed {
+    /// 裏のコマンドの結果か、1 回きりの予約の時刻を待っている。
+    Waiting,
+    /// 走っている。寝ると、その場で途切れる。
+    Running,
+}
+
 impl Thread {
     fn unfinished_work(&self, now_ms: i64) -> Option<UnfinishedWork> {
         match self.activity() {
@@ -47,6 +61,18 @@ impl Thread {
                         .then_some(UnfinishedWork::WaitingForBackground)
                 }
             }
+        }
+    }
+
+    fn awake_need(&self, now_ms: i64) -> Option<AwakeNeed> {
+        match self.unfinished_work(now_ms) {
+            Some(UnfinishedWork::Running) => Some(AwakeNeed::Running),
+            // 人が戻って答えるまで進まない。
+            Some(UnfinishedWork::WaitingForPerson) => None,
+            // 予約した時刻が来てから動き出すまでの少しの間は、残っている物が無いように見える。
+            Some(UnfinishedWork::WaitingForBackground) | None => (self.command_tx.is_some()
+                && AgentPanel::waits_for_one_time_work(self, now_ms))
+            .then_some(AwakeNeed::Waiting),
         }
     }
 }
@@ -126,6 +152,17 @@ impl AgentPanel {
             .iter()
             .filter_map(|thread| thread.unfinished_work(now))
             .collect()
+    }
+
+    /// コンピュータを寝かせないでほしい訳のうち、いちばん強い物（スリープの抑止）。無ければ `None`。
+    ///
+    /// 時間が過ぎるだけでも変わる（待つ上限）。変わったことは知らせないので、聞く側が時々聞き直す。
+    pub fn awake_need(&self) -> Option<AwakeNeed> {
+        let now = now_unix_ms();
+        self.threads
+            .iter()
+            .filter_map(|thread| thread.awake_need(now))
+            .max()
     }
 }
 
@@ -469,6 +506,85 @@ mod tests {
 
             panel.on_event(0, AgentEvent::SessionLost, cx);
             assert_eq!(panel.unfinished_work(), [], "プロセスはもう無い");
+        });
+        watched.discard();
+    }
+
+    /// コンピュータを寝かせない訳になるのは、放っておいても終わる物だけ。繰り返す予約・上限を過ぎた待ち・
+    /// 上限より先の予約・人の答えを数えると、誰も見ていないコンピュータが起き続ける。
+    #[gpui::test]
+    fn only_work_that_ends_keeps_the_computer_awake(cx: &mut gpui::TestAppContext) {
+        let (watched, cx) = Watched::new("awake", cx);
+        let need = |minutes_since_it_moved: i64,
+                    work: BackgroundWork,
+                    cx: &mut gpui::VisualTestContext| {
+            watched.panel.update(cx, |panel, cx| {
+                panel.debug_report_background_work(false, 0, cx);
+                let thread = &mut panel.threads[0];
+                thread.background = work;
+                thread.last_active_at_ms = now_unix_ms() - minutes_since_it_moved * 60_000;
+                panel.awake_need()
+            })
+        };
+        let tasks = |tasks: usize| BackgroundWork {
+            tasks,
+            ..BackgroundWork::default()
+        };
+        let reserved = |minutes_from_now: i64, repeats: bool| BackgroundWork {
+            wakeups: vec![Wakeup {
+                id: None,
+                at_ms: now_unix_ms() + minutes_from_now * 60_000,
+                repeats,
+            }],
+            ..BackgroundWork::default()
+        };
+        let both = BackgroundWork {
+            tasks: 1,
+            ..reserved(30, true)
+        };
+        let going_on = BackgroundWork {
+            running: true,
+            ..BackgroundWork::default()
+        };
+
+        assert_eq!(need(0, tasks(0), cx), None, "何も残っていない");
+        assert_eq!(need(0, tasks(1), cx), Some(AwakeNeed::Waiting));
+        assert_eq!(need(119, tasks(1), cx), Some(AwakeNeed::Waiting));
+        assert_eq!(need(121, tasks(1), cx), None, "2 時間、何も起きていない");
+        assert_eq!(need(0, reserved(30, false), cx), Some(AwakeNeed::Waiting));
+        assert_eq!(
+            need(30, reserved(-1, false), cx),
+            Some(AwakeNeed::Waiting),
+            "時刻は来た。これから動き出す"
+        );
+        assert_eq!(need(30, reserved(-3, false), cx), None, "起きた後の控え");
+        assert_eq!(need(0, reserved(180, false), cx), None, "3 時間後の予約");
+        assert_eq!(need(0, reserved(30, true), cx), None, "繰り返す予約だけ");
+        assert_eq!(need(0, both, cx), Some(AwakeNeed::Waiting));
+        assert_eq!(need(121, going_on, cx), Some(AwakeNeed::Running));
+
+        watched.panel.update(cx, |panel, cx| {
+            panel.on_event(0, AgentEvent::TurnStarted, cx);
+            assert_eq!(panel.awake_need(), Some(AwakeNeed::Running), "返事の途中");
+            panel.debug_report_background_work(true, 1, cx);
+            let _answers = panel.debug_request_permission("gh run view", cx);
+            assert_eq!(panel.awake_need(), None, "人の答えを待っている");
+            panel.respond_permission(0, 0, cx);
+            panel.on_event(0, turn_ended(), cx);
+            panel.debug_report_background_work(false, 1, cx);
+            assert_eq!(panel.awake_need(), Some(AwakeNeed::Waiting));
+
+            // 何本かあれば、いちばん強い訳を返す。
+            panel
+                .threads
+                .push(Thread::empty("もう 1 本".to_string(), 0));
+            panel.on_event(1, AgentEvent::TurnStarted, cx);
+            assert_eq!(panel.awake_need(), Some(AwakeNeed::Running));
+            panel.on_event(1, turn_ended(), cx);
+            assert_eq!(panel.awake_need(), Some(AwakeNeed::Waiting));
+
+            panel.on_event(0, AgentEvent::SessionLost, cx);
+            assert_eq!(panel.awake_need(), None, "プロセスはもう無い");
         });
         watched.discard();
     }

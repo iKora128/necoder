@@ -136,15 +136,27 @@ impl AgentPanel {
     /// 自動で止めてよくなる時刻（unix ms）。猶予が明けていても、裏の作業を待っている間は先へ延ばす。
     fn idle_stop_at(thread: &Thread, grace_ms: i64) -> i64 {
         let quiet_until = thread.last_active_at_ms + grace_ms;
-        Self::background_wait_until(thread).map_or(quiet_until, |until| until.max(quiet_until))
+        Self::background_wait_until(thread, |_| true)
+            .map_or(quiet_until, |until| until.max(quiet_until))
     }
 
     fn waits_for_background(thread: &Thread, now_ms: i64) -> bool {
-        Self::background_wait_until(thread).is_some_and(|until| until >= now_ms)
+        Self::background_wait_until(thread, |_| true).is_some_and(|until| until >= now_ms)
     }
 
-    /// 裏の作業をいつまで待つか（unix ms）。待つものが無ければ `None`。
-    fn background_wait_until(thread: &Thread) -> Option<i64> {
+    /// 裏のコマンドの結果か、1 回きりの予約を待っているか。繰り返す予約だけなら false（残っている限り
+    /// 終わらない。スリープの抑止が数えると、コンピュータが二度と寝なくなる）。
+    pub(crate) fn waits_for_one_time_work(thread: &Thread, now_ms: i64) -> bool {
+        Self::background_wait_until(thread, |wakeup| !wakeup.repeats)
+            .is_some_and(|until| until >= now_ms)
+    }
+
+    /// 裏の作業をいつまで待つか（unix ms）。待つものが無ければ `None`。予約は `counts` が選んだ物だけを
+    /// 数える。
+    fn background_wait_until(
+        thread: &Thread,
+        counts: impl Fn(&acp_client::background::Wakeup) -> bool,
+    ) -> Option<i64> {
         let limit = thread.last_active_at_ms + BACKGROUND_WAIT_LIMIT_MS;
         let work = &thread.background;
         if work.running || work.tasks > 0 {
@@ -153,7 +165,7 @@ impl AgentPanel {
         work.wakeups
             .iter()
             // 上限より先の予約（毎朝の確認など）は待たない。
-            .filter(|wakeup| wakeup.at_ms <= limit)
+            .filter(|wakeup| wakeup.at_ms <= limit && counts(wakeup))
             .map(|wakeup| {
                 if wakeup.repeats {
                     // 2 回目からの時刻は届かない。起きている間は「最後に動いた時刻」が進むので続く。

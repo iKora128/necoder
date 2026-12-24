@@ -163,7 +163,7 @@ pub(crate) fn intercept_window_close(window: &mut Window, cx: &mut App) -> bool 
     workspace.update(cx, |workspace, cx| workspace.guard_window_close(window, cx))
 }
 
-fn workspace_windows(cx: &App) -> Vec<WindowHandle<Workspace>> {
+pub(crate) fn workspace_windows(cx: &App) -> Vec<WindowHandle<Workspace>> {
     cx.windows()
         .into_iter()
         .filter_map(|window| window.downcast::<Workspace>())
@@ -195,15 +195,18 @@ fn keep_running_out_of_sight(cx: &mut App) {
 }
 
 impl Workspace {
+    /// この窓の全プロジェクトと Chat。
+    pub(crate) fn every_session(&self) -> impl Iterator<Item = &ProjectSession> {
+        self.project_sessions
+            .sessions
+            .iter()
+            .chain(self.project_sessions.chat.as_ref())
+    }
+
     /// この窓で動いているもの（全プロジェクト + Chat・Fleet で足したエージェントと端末も）。
     pub(crate) fn running_work(&self, cx: &App) -> RunningWork {
         let mut work = RunningWork::default();
-        let sessions = self
-            .project_sessions
-            .sessions
-            .iter()
-            .chain(self.project_sessions.chat.as_ref());
-        for session in sessions {
+        for session in self.every_session() {
             for panel in &session.fleet_agents {
                 for unfinished in panel.read(cx).unfinished_work() {
                     match unfinished {
