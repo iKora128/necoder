@@ -21863,12 +21863,13 @@ PYEOF"#;
     ) {
         use acp_client::background::BackgroundWork;
         let settings_path = init_test_settings(cx, "own-work-saved");
-        let db_path = std::env::temp_dir().join(format!(
-            "necoder_agent_own_work_saved_{}_{}.db",
+        // フォルダごと消す（DB が横に作る `-wal` なども残さない）。
+        let folder = std::env::temp_dir().join(format!(
+            "necoder_agent_own_work_saved_{}_{}",
             std::process::id(),
             now_unix_ms()
         ));
-        let storage = storage::Storage::open(&db_path).expect("DB を開ける");
+        let storage = storage::Storage::open(&folder.join("necoder.db")).expect("DB を開ける");
         let saved = |thread_id: &str| -> Vec<String> {
             storage
                 .load_recent_turns(thread_id, 10)
@@ -21962,7 +21963,7 @@ PYEOF"#;
             );
         });
         std::fs::remove_file(settings_path).ok();
-        std::fs::remove_file(db_path).ok();
+        std::fs::remove_dir_all(folder).ok();
     }
 
     /// O11: ターンのトークンとコスト（会話の累計の差分）を台帳へ書き、レート制限はエージェントごとの

@@ -633,8 +633,9 @@ mod tests {
     #[gpui::test]
     fn stopping_saves_what_is_not_in_the_database_yet(cx: &mut gpui::TestAppContext) {
         let settings_path = settings_for_test(cx, "save-on-stop");
-        let db_path = settings_path.with_extension("db");
-        let storage = storage::Storage::open(&db_path).expect("DB を開ける");
+        // フォルダごと消す（DB が横に作る `-wal` なども残さない）。
+        let folder = settings_path.with_extension("");
+        let storage = storage::Storage::open(&folder.join("necoder.db")).expect("DB を開ける");
         let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
         panel.update(cx, |panel, cx| {
             panel.set_storage(storage.clone(), cx);
@@ -679,7 +680,7 @@ mod tests {
             );
         });
         std::fs::remove_file(settings_path).ok();
-        std::fs::remove_file(db_path).ok();
+        std::fs::remove_dir_all(folder).ok();
     }
 
     /// 「今止める」（リソースの画面・休ませる）も、裏の作業を待っているエージェントは残す。

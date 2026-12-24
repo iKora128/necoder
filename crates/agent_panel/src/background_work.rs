@@ -134,20 +134,22 @@ mod tests {
     use super::*;
     use acp_client::background::{BackgroundWork, Wakeup};
 
-    /// 名前や要約を AI に付けさせない（本物のエージェントを起こさない）設定。
-    fn settings_for_test(cx: &mut gpui::TestAppContext, label: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "necoder_agent_own_run_{label}_{}_{}.json",
+    /// 設定と DB を置くフォルダ。設定では、名前や要約を AI に付けさせない（本物のエージェントを起こさない）。
+    fn folder_for_test(cx: &mut gpui::TestAppContext, label: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!(
+            "necoder_agent_own_run_{label}_{}_{}",
             std::process::id(),
             now_unix_ms()
         ));
+        std::fs::create_dir_all(&folder).expect("テスト用のフォルダを作れる");
+        let settings_path = folder.join("settings.json");
         std::fs::write(
-            &path,
+            &settings_path,
             r#"{"onboarded":true,"agent_prewarm":false,"agent_auto_name":false,"tier2_summaries":false}"#,
         )
         .expect("テスト用の設定を書ける");
-        cx.update(|cx| settings::init(Some(path.clone()), None, cx));
-        path
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        folder
     }
 
     /// エージェントからの知らせ: 走っているか・裏で動いている物の数。
@@ -186,7 +188,7 @@ mod tests {
     struct Watched {
         panel: Entity<AgentPanel>,
         notices: Rc<RefCell<Vec<(TurnOutcome, String)>>>,
-        files: [PathBuf; 2],
+        folder: PathBuf,
     }
 
     impl Watched {
@@ -194,10 +196,9 @@ mod tests {
             label: &str,
             cx: &'a mut gpui::TestAppContext,
         ) -> (Self, &'a mut gpui::VisualTestContext) {
-            let settings_path = settings_for_test(cx, label);
+            let folder = folder_for_test(cx, label);
             // 保存した返事と、その後に書いた分は別の発言になる（実際と同じ）。DB が無いとつながる。
-            let db_path = settings_path.with_extension("db");
-            let storage = storage::Storage::open(&db_path).expect("DB を開ける");
+            let storage = storage::Storage::open(&folder.join("necoder.db")).expect("DB を開ける");
             let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
             panel.update(cx, |panel, cx| panel.set_storage(storage, cx));
             let notices = Rc::new(RefCell::new(Vec::new()));
@@ -214,22 +215,20 @@ mod tests {
                 })
                 .detach();
             });
-            let files = [settings_path, db_path];
             (
                 Self {
                     panel,
                     notices,
-                    files,
+                    folder,
                 },
                 cx,
             )
         }
 
+        /// フォルダごと消す（DB が横に作る `-wal` なども残さない）。
         fn discard(self) {
-            for file in &self.files {
-                if let Err(error) = std::fs::remove_file(file) {
-                    eprintln!("テスト用のファイルを消せない: {error}");
-                }
+            if let Err(error) = std::fs::remove_dir_all(&self.folder) {
+                eprintln!("テスト用のフォルダを消せない: {error}");
             }
         }
 
