@@ -249,6 +249,7 @@ agent:
   thread_menu_close: 閉じる
   handoff_note: 新しいセッションで続けます。次の送信に前の会話の抜粋を付けます
   handoff_divider: ここから新しいセッション
+  idle_stop_divider: メモリ解放のため停止しました（バックグラウンドの作業と予約も）
   handoff_unavailable: 新しいセッションで続けられません（会話がない・実行中・承認待ち）
   fork_command_description: 会話を複製した新しいタブで続ける（元の会話は残る）
   fork_command_hint: "[タブの名前]"
@@ -713,6 +714,7 @@ quit_confirm:
   title: "実行中の処理があります"
   working: "実行中のエージェント %{n}"
   waiting: "承認・質問を待っているエージェント %{n}"
+  background: "バックグラウンドの作業・予約を待っているエージェント %{n}"
   terminals: "前面でプロセスが動いているターミナル %{n}"
   detail_quit_hide: "終了すると、これらは停止します。非表示にすればバックグラウンドで動き続け、Dock のアイコンから戻れます。"
   detail_quit_minimize: "終了すると、これらは停止します。最小化すればバックグラウンドで動き続けます。"

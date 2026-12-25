@@ -96,7 +96,8 @@
 | ↳ **再生**（`session/load` でエージェントが送り直す過去の会話。開いた時だけ transcript に積む） | `AgentEvent::HistoryReplayed` / `acp_client::history::ReplayLog` | —（「以前の N 件は省略しました」の区切りだけ出る） | — |
 | ↳ **新しいセッションで続ける**（handoff。今の会話の抜粋を前置きに、同じタブで新しいセッションへ。要約はしない） | `AgentPanel::continue_in_new_session` / `Thread.handoff_preamble`（action `ContinueInNewSession`） | 新しいセッションで続ける | Continue in a new session |
 | ↳ **fork**（`/fork`。会話を複製した新しいタブへ移る。元の会話は元のタブに残る） | `AgentPanel::fork_active_thread` / `Thread.fork`（ACP `session/fork`） | fork | fork |
-| ↳ **区切り**（transcript の会話ではない一行: 省略・新しいセッション・Captain の会話の交代。エージェントには送らない。検索・前置きに入れない） | `Entry::Notice`（DB の role `notice`） | （文そのもの） | （the text itself） |
+| ↳ **裏の作業**（返事を終えた後もエージェントが続けている仕事。裏で走らせたコマンド・自分から動き直した走り・予約した起床。残っている間は自動停止の対象にしない・ARCHITECTURE §7.8） | `acp_client::background::BackgroundWork` / `AgentEvent::BackgroundWork` / `Thread.background` | バックグラウンドの作業 | Background tasks |
+| ↳ **区切り**（transcript の会話ではない一行: 省略・新しいセッション・Captain の会話の交代・裏の作業を残したままの停止。エージェントには送らない。検索・前置きに入れない） | `Entry::Notice`（DB の role `notice`） | （文そのもの） | （the text itself） |
 | ↳ **necoder の知らせ**（人ではなく necoder が書いてスレッドへ送った発話。Captain を起こす台帳の未読など。エージェントには user ターンとして届くが、transcript では人の発話と分けた灰色のカード。出所の名前は呼び手が渡す。「頼んだこと」「最終入力」・本文の一致には数えない。送る本文は `<necoder-event>` の印つき・DB は role `auto_prompt`＝再起動と再生を越えて残る・FLEET-V2 §3.6） | `Entry::AutoPrompt` / `AgentPanel::send_auto_prompt_to` | イベント · 〈時刻〉（〈出所〉） | Event · 〈time〉 (〈source〉) |
 | ↳ **前置き**（スレッドの送信に毎回付ける necoder の文脈。Captain の役割・現況・直近の采配。transcript には出さない・送る本文では `<necoder-context>` で囲み、再生では外す） | `AgentPanel::set_prompt_context` | （UI には出さない語） | — |
 | ↳ **前の会話**（新しいセッションで続けた・引き継げずに替わった会話 id。履歴で重ねて出さない鍵） | `thread_past_sessions`（storage） | — | — |
@@ -148,9 +149,9 @@
 | **プレビュータブ**（エクスプローラの 1 回クリックで開く・次の 1 回クリックで置き換わる・名前が斜体・O26） | `EditorTab::preview` / `open_file_preview`（設定 `preview_tabs`） | プレビュータブ | Preview tab |
 | **ピン留め**（タブを左端に留め、まとめて閉じる操作と ⌘W で閉じない・窓セッションに残る・O26） | `EditorTab::pinned` / `TogglePinTab` / 窓セッション `pinned_files` | ピン留め / ピン留めを外す | Pin tab / Unpin tab |
 | **自動保存**（他へ移った時 / 手を止めた時に未保存のタブを書く・外で変わったタブは書かない・O26） | `auto_save`（設定 `auto_save`・`AutoSave`） | 自動保存 / 他へ移った時 / 手を止めた時 | Auto save / On focus change / After a pause |
-| **作業中はスリープさせない**（作業中のスレッドが全窓で 1 本でもある間だけ、放っておいた時のスリープを止める・O13） | `keep_awake`（設定 `keep_awake`・`KeepAwake`） | 作業中はスリープさせない | Keep awake while agents work |
+| **作業中はスリープさせない**（寝かせない訳のあるスレッドが全窓で 1 本でもある間だけ、放っておいた時のスリープを止める。裏の作業を待っている間も、電源につないでいれば 2 時間まで数える・O13） | `keep_awake`（設定 `keep_awake`・`KeepAwake`）/ `AwakeNeed`（寝かせない訳） | 作業中はスリープさせない | Keep awake while agents work |
 | **質問待ち**（エージェントが選択肢付きで聞いてきて止まっている。状態は承認待ちと同じ Blocked） | `PanelEvent::QuestionWaiting` / `AttentionKind::Question` | 質問待ち | Waiting for an answer |
-| **終了の確認**（⌘Q・窓を閉じる時。動いているエージェント・ターミナルがある時だけ。窓を閉じる時はその窓の分だけ数える） | `quit_guard` / `QuitConfirmState`（設定 `confirm_quit`） | 終了時の確認 | Confirm before quitting |
+| **終了の確認**（⌘Q・窓を閉じる時。動いているエージェント・ターミナルがある時だけ。裏の作業を待っているエージェントも数える。窓を閉じる時はその窓の分だけ数える） | `quit_guard` / `QuitConfirmState` / `UnfinishedWork`（設定 `confirm_quit`） | 終了時の確認 | Confirm before quitting |
 | ↳ **隠して動かし続ける**（既定。mac はアプリを隠す・他 OS は最小化。ほかの窓が残る時はその窓だけを最小化。プロセスは止めないが、終了・クラッシュを越えては続かない） | `QuitChoice::KeepRunning` | 隠して動かし続ける / 最小化して動かし続ける | Hide and keep running / Minimize and keep running |
 | **AI 全画面**（solo で中央エディタを Agent に差し替える。左/下ドックは各自の ON/OFF） | `agent_full_screen` / `ToggleAgentFullScreen` | AI を全画面 | AI full screen |
 | **「最新へ」ボタン**（transcript を遡り中だけ右下に出る・最下部へ戻す） | `render_jump_to_latest` | 最新へ | Jump to latest |

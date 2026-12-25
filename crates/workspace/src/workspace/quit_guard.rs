@@ -4,14 +4,16 @@
 //! 一緒に止まる。本格的な daemon 化は別の仕事で、ここは安く効く方: **動いているものがある時だけ**
 //! 「隠して動かし続ける / 終了する / キャンセル」を聞く。何も動いていなければ今までどおり即終了する。
 //!
-//! 数えるもの（全窓・全プロジェクト・Chat も）: 実行中（Working）と承認待ち・質問待ち（Blocked）の
-//! スレッド、前面でシェル以外のプロセスが動いている端末（`TerminalView::has_foreground_process`）。
+//! 数えるもの（全窓・全プロジェクト・Chat も）: 止めると仕事が失われるスレッド（`UnfinishedWork`: 実行中・
+//! 承認や質問の答え待ち・返事は終えたが裏の作業や予約を待っている）、前面でシェル以外のプロセスが動いている
+//! 端末（`TerminalView::has_foreground_process`）。
 //!
 //! 入口は 3 つ: [`request_quit`]（⌘Q・メニューの「終了」・macOS の Dock / AppleScript の「終了」は
 //! main のフックがここへ回す）、OS 経由の窓閉じ（`install_window_close_hook`）、自前 titlebar の ×。
 
 use crate::persistence::{is_quitting, mark_quitting};
 use crate::workspace::*;
+use agent_panel::UnfinishedWork;
 use gpui::WindowHandle;
 use settings_core::QuitConfirmation;
 
@@ -24,22 +26,25 @@ impl gpui::Global for AppStorage {}
 /// いま動いているもの（確認ダイアログの本文と「聞くか」の判定に使う）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RunningWork {
-    /// 実行中（Working）のスレッド。
+    /// 実行中のスレッド（返事の後に自分から動いている分も）。
     pub(crate) working: usize,
-    /// 承認待ち・質問待ち（Blocked）のスレッド。
+    /// 承認待ち・質問待ちのスレッド。
     pub(crate) waiting: usize,
+    /// 裏の作業や予約を待っているスレッド。画面では「待機中」だが、止めると結果を受け取る者がいなくなる。
+    pub(crate) background: usize,
     /// 前面でプロセスが動いている端末。
     pub(crate) terminals: usize,
 }
 
 impl RunningWork {
     pub(crate) fn is_idle(&self) -> bool {
-        self.working == 0 && self.waiting == 0 && self.terminals == 0
+        *self == Self::default()
     }
 
     fn add(&mut self, other: RunningWork) {
         self.working += other.working;
         self.waiting += other.waiting;
+        self.background += other.background;
         self.terminals += other.terminals;
     }
 }
@@ -158,7 +163,7 @@ pub(crate) fn intercept_window_close(window: &mut Window, cx: &mut App) -> bool 
     workspace.update(cx, |workspace, cx| workspace.guard_window_close(window, cx))
 }
 
-fn workspace_windows(cx: &App) -> Vec<WindowHandle<Workspace>> {
+pub(crate) fn workspace_windows(cx: &App) -> Vec<WindowHandle<Workspace>> {
     cx.windows()
         .into_iter()
         .filter_map(|window| window.downcast::<Workspace>())
@@ -190,21 +195,24 @@ fn keep_running_out_of_sight(cx: &mut App) {
 }
 
 impl Workspace {
+    /// この窓の全プロジェクトと Chat。
+    pub(crate) fn every_session(&self) -> impl Iterator<Item = &ProjectSession> {
+        self.project_sessions
+            .sessions
+            .iter()
+            .chain(self.project_sessions.chat.as_ref())
+    }
+
     /// この窓で動いているもの（全プロジェクト + Chat・Fleet で足したエージェントと端末も）。
     pub(crate) fn running_work(&self, cx: &App) -> RunningWork {
         let mut work = RunningWork::default();
-        let sessions = self
-            .project_sessions
-            .sessions
-            .iter()
-            .chain(self.project_sessions.chat.as_ref());
-        for session in sessions {
+        for session in self.every_session() {
             for panel in &session.fleet_agents {
-                for (_, _, activity) in panel.read(cx).beacons() {
-                    match activity {
-                        agent_panel::ThreadActivity::Working => work.working += 1,
-                        agent_panel::ThreadActivity::Blocked => work.waiting += 1,
-                        _ => {}
+                for unfinished in panel.read(cx).unfinished_work() {
+                    match unfinished {
+                        UnfinishedWork::Running => work.working += 1,
+                        UnfinishedWork::WaitingForPerson => work.waiting += 1,
+                        UnfinishedWork::WaitingForBackground => work.background += 1,
                     }
                 }
             }
@@ -309,6 +317,7 @@ impl Workspace {
         for (count, key) in [
             (state.work.working, "quit_confirm.working"),
             (state.work.waiting, "quit_confirm.waiting"),
+            (state.work.background, "quit_confirm.background"),
             (state.work.terminals, "quit_confirm.terminals"),
         ] {
             if count == 0 {
@@ -472,10 +481,11 @@ impl Workspace {
 mod tests {
     use super::*;
 
-    fn work(working: usize, waiting: usize, terminals: usize) -> RunningWork {
+    fn work(working: usize, waiting: usize, background: usize, terminals: usize) -> RunningWork {
         RunningWork {
             working,
             waiting,
+            background,
             terminals,
         }
     }
@@ -490,7 +500,13 @@ mod tests {
 
     #[test]
     fn any_running_agent_or_terminal_asks_first() {
-        for running in [work(1, 0, 0), work(0, 1, 0), work(0, 0, 1), work(2, 1, 3)] {
+        for running in [
+            work(1, 0, 0, 0),
+            work(0, 1, 0, 0),
+            work(0, 0, 1, 0),
+            work(0, 0, 0, 1),
+            work(2, 1, 4, 3),
+        ] {
             assert!(
                 quit_needs_confirmation(QuitConfirmation::WhenRunning, running),
                 "{running:?} は聞く"
@@ -502,15 +518,15 @@ mod tests {
     fn turning_the_setting_off_never_asks() {
         assert!(!quit_needs_confirmation(
             QuitConfirmation::Never,
-            work(3, 2, 1)
+            work(3, 2, 1, 1)
         ));
     }
 
     #[test]
     fn running_work_adds_up_across_windows() {
-        let mut total = work(1, 0, 2);
-        total.add(work(0, 1, 1));
-        assert_eq!(total, work(1, 1, 3));
+        let mut total = work(1, 0, 1, 2);
+        total.add(work(0, 1, 2, 1));
+        assert_eq!(total, work(1, 1, 3, 3));
         assert!(!total.is_idle());
     }
 
@@ -575,6 +591,54 @@ mod tests {
         });
         assert!(workspace.read_with(cx, |workspace, _| workspace.overlays.quit_confirm.is_none()));
         assert!(!is_quitting());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 返事が終わって「待機中」に見える Claude も、裏の作業を待っている間と、自分から動いている間は
+    /// 止まると困る。以前は数えず、⌘Q で確認なしにプロセスごと終わっていた。全部終われば確認は出ない。
+    #[gpui::test]
+    fn an_agent_waiting_for_background_work_also_opens_the_confirm(cx: &mut gpui::TestAppContext) {
+        let (workspace, cx, root) = workspace_window("background", "", cx);
+        let confirmed = |workspace: &Workspace| {
+            workspace
+                .overlays
+                .quit_confirm
+                .as_ref()
+                .map(|state| state.work)
+        };
+        let closing = |running: bool, tasks: usize, cx: &mut gpui::VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let panel = workspace.project_sessions.sessions[0].agent_panel.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.debug_report_background_work(running, tasks, cx)
+                });
+                let guarded = workspace.guard_window_close(window, cx);
+                let shown = confirmed(workspace);
+                assert_eq!(guarded, shown.is_some());
+                workspace.overlays.quit_confirm = None;
+                shown
+            })
+        };
+        assert_eq!(
+            closing(false, 1, cx),
+            Some(work(0, 0, 1, 0)),
+            "裏のコマンドの結果を待っている"
+        );
+        assert_eq!(
+            closing(true, 0, cx),
+            Some(work(1, 0, 0, 0)),
+            "自分から動いて続きを書いている"
+        );
+        assert_eq!(closing(false, 0, cx), None, "全部終わった");
+
+        closing(false, 1, cx);
+        cx.cx.update(request_quit);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| confirmed(workspace)),
+            Some(work(0, 0, 1, 0)),
+            "⌘Q でも確認が開く"
+        );
+        assert!(!is_quitting(), "確認中は終了していない");
         let _ = std::fs::remove_dir_all(&root);
     }
 

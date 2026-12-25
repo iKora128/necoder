@@ -153,6 +153,7 @@ impl Workspace {
                 digest,
                 outcome,
                 muted,
+                unprompted,
             } => {
                 self.project_sessions.sessions[session_index].waiting_thread = None;
                 let completed = *outcome == agent_panel::TurnOutcome::Completed;
@@ -196,7 +197,22 @@ impl Workspace {
                     }
                     _ => (TaskPhase::ReviewReady, "all_agent_turns_ended"),
                 };
-                self.transition_task_space(session_index, phase, reason, digest.as_deref(), cx);
+                // 自分から動いた分には始まりの知らせ（作業中へ戻す）が無い。その間に人や Captain が先へ
+                // 進めた Task（統合した・片付けた・直しを頼んだ…）を、確認待ちへ引き戻さない。
+                let moved_on = *unprompted
+                    && self
+                        .project_sessions
+                        .projects
+                        .get(session_index)
+                        .is_some_and(|slot| {
+                            !matches!(
+                                slot.task_space.phase,
+                                TaskPhase::Working | TaskPhase::Blocked | TaskPhase::ReviewReady
+                            )
+                        });
+                if !moved_on {
+                    self.transition_task_space(session_index, phase, reason, digest.as_deref(), cx);
+                }
                 // Captain wake（§5.3・Task の Done 遷移で即時・自分自身=integration は起こさない）。
                 if !is_integration_slot {
                     self.wake_captain(session_index, cx);
@@ -1029,6 +1045,84 @@ fn opens_in_default_app(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// エージェントが自分から動いた分の終わりは、人が先へ進めた Task を確認待ちへ引き戻さない（統合した
+    /// Task がまた「要対応」に並ぶ）。まだ見ていない Task なら、新しい結果をニュースに載せる。
+    #[gpui::test]
+    fn unprompted_work_does_not_reopen_a_task_that_moved_on(cx: &mut gpui::TestAppContext) {
+        let base = std::env::temp_dir().join(format!("necoder_unprompted_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let folders = vec![base.join("main"), base.join("task")];
+        for folder in &folders {
+            std::fs::create_dir_all(folder).expect("作れる");
+        }
+        let settings_path = base.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"onboarded":true,"agent_prewarm":false}"#,
+        )
+        .expect("設定を書ける");
+        cx.update(|cx| settings::init(Some(settings_path), None, cx));
+        let (workspace, cx) =
+            cx.add_window_view(|_, cx| Workspace::new(folders, Theme::dark(), None, cx));
+        let panel = workspace.update(cx, |workspace, _| {
+            for session in &mut workspace.project_sessions.sessions {
+                session._watch = None;
+                session._watch_pump = None;
+            }
+            workspace.project_sessions.projects[1].task_space.kind = SpaceKind::Task;
+            workspace.project_sessions.sessions[1].agent_panel.clone()
+        });
+        // その段階の Task で 1 回分が終わった後の、段階とニュースの行数。
+        let after = |phase: TaskPhase, unprompted: bool, cx: &mut gpui::VisualTestContext| {
+            workspace.update(cx, |workspace, _| {
+                workspace.project_sessions.projects[1].task_space.phase = phase;
+                workspace.notifications.news.clear();
+            });
+            panel.update(cx, |_, cx| {
+                cx.emit(agent_panel::PanelEvent::TurnEnded {
+                    thread: "スレッド1".into(),
+                    thread_id: "t1".into(),
+                    color: gpui::hsla(0., 0., 0.5, 1.),
+                    summary: "完了".into(),
+                    digest: Some("CI が通りました".into()),
+                    outcome: agent_panel::TurnOutcome::Completed,
+                    muted: true,
+                    unprompted,
+                })
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, _| {
+                (
+                    workspace.project_sessions.projects[1].task_space.phase,
+                    workspace.notifications.news.len(),
+                )
+            })
+        };
+        for phase in [
+            TaskPhase::ChangesRequested,
+            TaskPhase::MergeReady,
+            TaskPhase::Integrating,
+            TaskPhase::Integrated,
+            TaskPhase::Failed,
+            TaskPhase::Archived,
+        ] {
+            assert_eq!(after(phase, true, cx), (phase, 0));
+        }
+        for phase in [
+            TaskPhase::Working,
+            TaskPhase::Blocked,
+            TaskPhase::ReviewReady,
+        ] {
+            assert_eq!(after(phase, true, cx), (TaskPhase::ReviewReady, 1));
+        }
+        assert_eq!(
+            after(TaskPhase::Integrated, false, cx),
+            (TaskPhase::ReviewReady, 1),
+            "送った文への返事は、これまでどおり確認待ちにする"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
 
     /// `.html` は「ブラウザ」でも「ソース」でもなく **necoder の整形プレビュー**で開く
     /// （2026-09-16・ユーザー判断）。ただし行番号つきで指された時はその行の source を見たい。

@@ -27,6 +27,7 @@ use acp_client::{
 };
 mod attention;
 mod auto_prompt;
+mod background_work;
 mod chat;
 mod history;
 mod idle;
@@ -40,6 +41,7 @@ pub mod sound;
 pub mod usage;
 
 pub use attention::{thread_state_layers, wants_attention, AttentionCounts, StateEdge};
+pub use background_work::{AwakeNeed, UnfinishedWork};
 
 /// 画面に出ているスレッドを「見た」とするまでの時間（素通りでは未確認を消さない）。
 const VIEW_DWELL: std::time::Duration = std::time::Duration::from_millis(700);
@@ -917,7 +919,8 @@ pub enum PanelEvent {
         thread: SharedString,
         color: Hsla,
     },
-    /// ターン完了（summary = 触ったファイル数・経過秒 / digest = 最後の発言の末尾・P1）。
+    /// ターン完了（summary = 触ったファイル数・経過秒 / digest = 最後の発言の末尾・P1）。返事の後に
+    /// エージェントが自分から動いた分の終わりも、知らせる物はこれで来る（`background_work.rs`）。
     /// `thread_id` はスレッドの永続 id（OS 通知の置き換えの鍵と、押した時の行き先・O12）。
     TurnEnded {
         thread: SharedString,
@@ -931,6 +934,9 @@ pub enum PanelEvent {
         outcome: TurnOutcome,
         /// エージェント別ミュート中（P2）: workspace はトーストを出さない（ニュースには載せる）。
         muted: bool,
+        /// 送った文への返事ではなく、エージェントが自分から動いた分の終わり。始まりの `TurnStarted` は
+        /// 来ないので、受け手は、その間に人が先へ進めた物（統合した Task など）を戻さない。
+        unprompted: bool,
     },
     TurnFailed {
         thread: SharedString,
@@ -1324,7 +1330,7 @@ struct Thread {
     pending_permission: Option<PendingPermission>,
     /// 回答待ちの Elicitation（選択肢付き質問。あれば composer 上部にカードを出す・単一選択のみ）。
     pending_elicitation: Option<PendingElicitation>,
-    /// 永続化済みの entries 数（TurnEnded 時にここから先を DB へ追記・M12-1）。
+    /// 永続化済みの entries 数（ターンの終わりなどに、ここから先を DB へ追記・M12-1）。
     persisted_entries: usize,
     /// このスレッドが（承認済み編集で）触ったファイル（色リンク・M12-4）。
     touched_files: Vec<std::path::PathBuf>,
@@ -1403,8 +1409,14 @@ struct Thread {
     /// いまのセッションを畳んでも会話を引き継げるか（エージェントが `loadSession` を広告）。
     /// `false` のスレッドのエージェントは自動では止めない（文脈が失われる）。
     session_resumable: bool,
-    /// エージェントが最後に働いた時刻（送信・ターン終了）。自動停止の起点。
+    /// エージェントが最後に働いた時刻（送信・ターン終了・ターンの外で自分から動いた時）。自動停止の
+    /// 起点。
     last_active_at_ms: i64,
+    /// ターンの外で続いている仕事（`AgentEvent::BackgroundWork` の最新の全量）。残っている間は
+    /// エージェントを自動で止めない（`idle.rs`）。プロセスの状態なので保存しない。
+    background: acp_client::background::BackgroundWork,
+    /// ターンの外で自分から動いた走りの控え（終わりを知らせるかの判断・`background_work.rs`）。
+    own_runs: background_work::OwnRuns,
     /// ターンのトークンとコストの数え方（O11）。ターンが終わるたびに台帳 `turn_usage` へ書く。
     usage: usage::CostMeter,
     /// 今のセッションの使用量の鍵（R08）。セッションを立てた時の宛先と設定（`agent_servers.<id>.env`）で
@@ -1459,6 +1471,31 @@ impl Thread {
     /// 再起動直後（送信路は初回送信まで無い）に消えていた。
     pub(crate) fn can_compact(&self) -> bool {
         self.command_tx.is_some() || self.acp_session_id.is_some()
+    }
+
+    /// 一度は保存した会話に、まだ DB へ書いていない続きがあるか。一度も保存していないスレッド（送る前に
+    /// 知らせの行だけが載った白紙）は数えない＝送っていない会話を履歴に出さない。
+    fn has_unsaved_entries(&self) -> bool {
+        self.persisted_entries > 0 && self.entries.len() > self.persisted_entries
+    }
+
+    /// 返事（か、自分から動いた走り）の終わりを画面の状態へ写す。`seen` = 目の前で終わった。
+    fn mark_finished(&mut self, end: TurnEnd, seen: bool) {
+        // 見ていないスレッドは「未確認」を灯す（見るまで残す）。開いたままのタブでも、裏のプロジェクト・
+        // 隠したパネル・別の窓なら見ていない。今見ているスレッドだけ即 Idle へ。
+        if !seen {
+            self.done = Some(end);
+            self.done_at = Some(std::time::Instant::now());
+        }
+        // 遷移スナップショット（P1 素材②）: Done = 最後の発言の末尾 1〜2 文。
+        // 本文の無いターン（ツールのみ等）は直前の digest を保つ。
+        let tail = self.entries.iter().rev().find_map(|entry| match entry {
+            Entry::Agent(text) => digest_tail(text),
+            _ => None,
+        });
+        if tail.is_some() {
+            self.digest = tail;
+        }
     }
 
     /// 現在の状態（herdr の 5 状態マップ・#）。Blocked（承認待ち）は Working（実行中）より優先で、
@@ -1537,6 +1574,8 @@ impl Thread {
             chat: None,
             session_resumable: false,
             last_active_at_ms: 0,
+            background: Default::default(),
+            own_runs: Default::default(),
             usage: usage::CostMeter::default(),
             usage_key: None,
             stock_key: None,
@@ -2666,6 +2705,8 @@ pub struct AgentPanel {
     prewarmed: std::collections::HashSet<String>,
     /// 入力を始めたので起こし直したスレッド（[`Self::wake_agent_for_typing`]）。止めるたびに外す。
     typing_woken: std::collections::HashSet<String>,
+    /// 使っていないエージェントを止めに来る次の見回り（一発のタイマー・`idle.rs`）。
+    idle_sweep: Option<gpui::Task<()>>,
     /// 先張りで立てたセッションを持つスレッド id（古い順）。[`MAX_IDLE_PREWARMED_SESSIONS`] を
     /// 超えたら、まだ使われていない古い物から畳む。
     prewarm_order: Vec<String>,
@@ -3250,6 +3291,7 @@ PYEOF"#;
             prewarm_gen: 0,
             prewarmed: std::collections::HashSet::new(),
             typing_woken: std::collections::HashSet::new(),
+            idle_sweep: None,
             prewarm_order: Vec::new(),
             prewarm_allowed: true,
             prewarm_on_screen: true,
@@ -3460,7 +3502,9 @@ PYEOF"#;
         cx.notify();
     }
 
-    /// 未永続の entries を DB へ追記し、スレッドのメタを upsert する（TurnEnded / 送信時・M12-1）。
+    /// 未永続の entries を DB へ追記し、スレッドのメタを upsert する（ターンの終わり・送信・エージェントが
+    /// 自分から動いた走りの終わり・止める時・M12-1）。書いた本文にはもう足せないので、書いている途中では
+    /// 呼ばない。
     fn persist_thread(&mut self, thread_index: usize) {
         let Some(storage) = self.storage.clone() else {
             return;
@@ -3737,7 +3781,12 @@ PYEOF"#;
 
     /// 実行中スレッド台帳（Global・全窓横断）へ自窓の状態を書く（⌘O ダッシュボード用・M12-12）。
     /// 各パネルの行を保持してから root ごとにまとめる。他の ACP の状態を上書きしない。
+    ///
+    /// 台帳を見ている側（Dock バッジ・スリープの抑止）は、変わった知らせを受けてからパネルを読みに来る。
+    /// 宛先のフォルダを持たないパネル（Chat）は行を載せないが、変わったことは同じように知らせる。
     fn sync_running_registry(&self, cx: &mut Context<Self>) {
+        let id = cx.entity_id();
+        let registry = cx.default_global::<RunningRegistry>();
         let Some(root) = self.dest_cwd.clone() else {
             return;
         };
@@ -3746,8 +3795,6 @@ PYEOF"#;
             .iter()
             .map(|thread| (thread.name.clone(), thread.color, thread.activity()))
             .collect();
-        let id = cx.entity_id();
-        let registry = cx.default_global::<RunningRegistry>();
         registry.1.insert(id, (root, rows));
         registry.rebuild();
     }
@@ -6369,6 +6416,29 @@ PYEOF"#;
         answers
     }
 
+    /// 開発用: アクティブスレッドのエージェントから、ターンの外で続いている仕事の知らせが届いたことにする
+    /// （workspace の終了の確認のテスト）。実際の `BackgroundWork` と同じ `on_event` を通す。エージェントは
+    /// 起こさず、動いている印として、受け手のいない送信路だけを持たせる。
+    pub fn debug_report_background_work(
+        &mut self,
+        running: bool,
+        tasks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(thread) = self.threads.get_mut(self.active) {
+            thread.command_tx.get_or_insert_with(|| mpsc::unbounded().0);
+        }
+        self.on_event(
+            self.active,
+            AgentEvent::BackgroundWork(acp_client::background::BackgroundWork {
+                running,
+                tasks,
+                wakeups: Vec::new(),
+            }),
+            cx,
+        );
+    }
+
     pub fn debug_set_activities(&mut self, cx: &mut Context<Self>) {
         for (index, thread) in self.threads.iter_mut().enumerate() {
             thread.running = false;
@@ -8624,6 +8694,35 @@ PYEOF"#;
             AgentEvent::TurnEnded { .. } | AgentEvent::Failed(_) | AgentEvent::AuthRequired { .. }
         );
         let turn_started = matches!(event, AgentEvent::TurnStarted);
+        // ターンの外で働いた印（裏の作業の知らせや予約した起床で、エージェントが自分から動き直した分）。
+        // 会話名やコマンド一覧のような、返事の後に遅れて届くだけの更新は入れない。
+        let background_changed = matches!(event, AgentEvent::BackgroundWork(_));
+        let worked_outside_turn = !thread.running
+            && (background_changed
+                || matches!(
+                    event,
+                    AgentEvent::AgentChunk(_)
+                        | AgentEvent::ThoughtChunk(_)
+                        | AgentEvent::ToolStarted(_)
+                        | AgentEvent::ToolUpdated(_)
+                        | AgentEvent::Plan(_)
+                        | AgentEvent::PermissionRequest { .. }
+                        | AgentEvent::ElicitationRequest { .. }
+                ));
+        // ターンの外で「いまは走っていない」と知らせてきた＝自分から動いて書いた本文は出そろっている。
+        let quiet_outside_turn =
+            !thread.running && matches!(&event, AgentEvent::BackgroundWork(work) if !work.running);
+        // 自分から動いた走りが終わり、返事の終わりと同じに知らせる時は、その長さ（`background_work.rs`）。
+        let own_run_ended = if thread.running {
+            None
+        } else {
+            thread.own_runs.observe(&event, now_unix_ms())
+        };
+        if turn_finished {
+            thread
+                .own_runs
+                .turn_ended(&thread.background, now_unix_ms());
+        }
         // 完了音・バンザイは**正常完了時のみ**（中断＝拒否/キャンセルや失敗では祝わない）。
         let turn_succeeded = matches!(
             event,
@@ -8667,6 +8766,9 @@ PYEOF"#;
                 thread.replay_pending = false;
                 // 起こしたばかりのセッション（先張りを含む）を、別スレッドの見回りが巻き込まないように。
                 thread.last_active_at_ms = now_unix_ms();
+                // 前のプロセスの裏の作業は、プロセスと一緒に終わっている。
+                thread.background = Default::default();
+                thread.own_runs = Default::default();
                 // 引き継げたか/引き継げなかったかの一言。前回 id が無い新規スレッドは黙って始める。
                 // 先張りだけで畳まれた白紙のスレッドも id を持つが、失う会話が無いので何も言わない。
                 let had_previous = thread.acp_session_id.is_some() && !thread.entries.is_empty();
@@ -8921,6 +9023,14 @@ PYEOF"#;
             }
             // ターンに使ったトークン（O11）。TurnEnded でコストと一緒に台帳へ書く。
             AgentEvent::TurnUsage(tokens) => thread.usage.observe_tokens(tokens),
+            AgentEvent::BackgroundWork(work) => {
+                thread.background = work;
+                if own_run_ended.is_some() {
+                    let seen = thread_index == active && panel_visibly_active;
+                    thread.mark_finished(TurnEnd::Completed, seen);
+                    celebrate_now = thread_index == active;
+                }
+            }
             AgentEvent::Modes { modes, current } => {
                 thread.available_modes = modes
                     .into_iter()
@@ -9265,22 +9375,8 @@ PYEOF"#;
                 // （thread 借用中なので index 経由で後段に回す）
                 thread.running = false;
                 thread.pending_permission = None; // 念のため（通常は応答時に消える）
-                                                  // 見ていないスレッドは「未確認」を灯す（見るまで残す）。
-                                                  // 開いたままのタブでも、裏のプロジェクト・隠したパネル・
-                                                  // 別の窓なら見ていない。今見ているスレッドだけ即 Idle へ。
-                if thread_index != active || !panel_visibly_active {
-                    thread.done = Some(reason);
-                    thread.done_at = Some(std::time::Instant::now());
-                }
-                // 遷移スナップショット（P1 素材②）: Done = 最後の発言の末尾 1〜2 文。
-                // 本文の無いターン（ツールのみ等）は直前の digest を保つ。
-                let tail = thread.entries.iter().rev().find_map(|entry| match entry {
-                    Entry::Agent(text) => digest_tail(text),
-                    _ => None,
-                });
-                if tail.is_some() {
-                    thread.digest = tail;
-                }
+                let seen = thread_index == active && panel_visibly_active;
+                thread.mark_finished(reason, seen);
                 // アクティブスレッドの**正常完了**でマスコットがバンザイ（数秒だけ）。中断/失敗では祝わない。
                 celebrate_now = thread_index == active && reason == TurnEnd::Completed;
             }
@@ -9411,20 +9507,23 @@ PYEOF"#;
                 tool: SharedString::from(tool),
             });
         }
-        if turn_finished {
+        let finished = turn_finished || own_run_ended.is_some();
+        if finished {
             // 完了音（設定 on・成功時のみ）。
-            if turn_succeeded {
+            if turn_succeeded || own_run_ended.is_some() {
                 self.ring_done(thread_index, cx);
             }
             self.sync_running_registry(cx); // 実行中 → 完了をダッシュボードへ（M12-12）
             self.persist_thread(thread_index); // turn 確定分を DB へ（M12-1）
-            self.record_turn_usage(thread_index, cx); // トークンとコストを台帳へ（O11）
-            self.maybe_auto_name(thread_index, cx); // 初回ターン後、既定名なら AI がタイトルを付ける（#6）
+            if turn_finished {
+                self.record_turn_usage(thread_index, cx); // トークンとコストを台帳へ（O11）
+                self.maybe_auto_name(thread_index, cx); // 初回ターン後、既定名なら AI がタイトルを付ける（#6）
+            }
             self.maybe_tier2_summary(thread_index, cx); // ✳ 1 行要約（P4・Done/Failed 遷移のみ）
             if let Some(thread) = self.threads.get(thread_index) {
-                let elapsed = thread
-                    .turn_started_at
-                    .map(|at| human_elapsed(at.elapsed().as_secs()))
+                let elapsed = own_run_ended
+                    .or_else(|| thread.turn_started_at.map(|at| at.elapsed()))
+                    .map(|elapsed| human_elapsed(elapsed.as_secs()))
                     .unwrap_or_default();
                 // 窓の中のトーストの文。終わり方で言い分ける（起動に失敗したのに「完了」と出していた。
                 // OS 通知の方は元から `AgentAlert::from_outcome` で分けている）。
@@ -9450,10 +9549,11 @@ PYEOF"#;
                     digest: thread.digest.clone(),
                     outcome: turn_outcome,
                     muted: thread.muted,
+                    unprompted: own_run_ended.is_some(),
                 });
             }
         }
-        if turn_finished {
+        if finished {
             self.preview_exists.borrow_mut().clear();
             self.refresh_chat_rows(cx);
             self.refresh_transcript_search(cx); // 会話が伸びた＝一致も数え直す
@@ -9465,6 +9565,36 @@ PYEOF"#;
         // 先張りのまま 1 度も送らないセッションにはターン終了が来ない。立った時点でも見回りを予約する。
         if session_started {
             self.schedule_idle_agent_sweep(cx);
+        }
+        // ターンの外で働いた分も「使った」に数える（ターン終了は来ない）。
+        if worked_outside_turn {
+            if let Some(thread) = self.threads.get_mut(thread_index) {
+                thread.last_active_at_ms = now_unix_ms();
+            }
+            // 裏の作業が変われば、待つ時間は伸びも縮みもする。本文の増分は数が多いので、予約がある
+            // うちは仕掛け直さない（来た時にまだ早ければ、見回りが自分で次を決める）。
+            if background_changed || self.idle_sweep.is_none() {
+                self.schedule_idle_agent_sweep(cx);
+            }
+            // 画面の状態は「待機中」のまま変わらなくても、コンピュータを寝かせない訳（`awake_need`）は変わる。
+            if background_changed {
+                self.sync_running_registry(cx);
+            }
+        }
+        // 自分から動いて書いた本文は、出そろったところで DB へ書く。次のターンの終わりを待つと、その前に
+        // necoder を終えた時に会話から消える。
+        if quiet_outside_turn
+            && self
+                .threads
+                .get(thread_index)
+                .is_some_and(Thread::has_unsaved_entries)
+        {
+            self.persist_thread(thread_index);
+        }
+        if permission_waiting || elicitation_waiting {
+            if let Some(thread) = self.threads.get_mut(thread_index) {
+                thread.own_runs.asked_a_person();
+            }
         }
         if permission_waiting {
             self.sync_running_registry(cx); // Blocked をレール/フッター/⌘O のロールアップへ即時反映
@@ -15702,6 +15832,8 @@ fn seed_threads() -> Vec<Thread> {
         chat: None,
         session_resumable: false,
         last_active_at_ms: 0,
+        background: Default::default(),
+        own_runs: Default::default(),
         usage: usage::CostMeter::default(),
         usage_key: None,
         stock_key: None,
@@ -21727,6 +21859,118 @@ PYEOF"#;
         assert_eq!(saved, vec!["最初の答えの続き", "待機中の報告"]);
         let _ = std::fs::remove_file(settings_path);
         let _ = std::fs::remove_file(db_path);
+    }
+
+    /// 返事の後にエージェントが自分から動いて書いた本文は、その走りが終わった時に保存する（ターンの
+    /// 終わりは来ない）。保存しないと、次に送る前に necoder を終えた時に会話から消える。書いている途中や
+    /// ターンの途中では保存しない（途切れた本文を DB に残さない）。
+    #[gpui::test]
+    fn text_written_outside_a_turn_is_saved_when_the_agent_goes_quiet(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use acp_client::background::BackgroundWork;
+        let settings_path = init_test_settings(cx, "own-work-saved");
+        // フォルダごと消す（DB が横に作る `-wal` なども残さない）。
+        let folder = std::env::temp_dir().join(format!(
+            "necoder_agent_own_work_saved_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let storage = storage::Storage::open(&folder.join("necoder.db")).expect("DB を開ける");
+        let saved = |thread_id: &str| -> Vec<String> {
+            storage
+                .load_recent_turns(thread_id, 10)
+                .expect("turns を読める")
+                .into_iter()
+                .map(|(_, content)| content)
+                .collect()
+        };
+        let work = |running: bool, tasks: usize| {
+            AgentEvent::BackgroundWork(BackgroundWork {
+                running,
+                tasks,
+                wakeups: Vec::new(),
+            })
+        };
+        let (panel, cx) = cx.add_window_view(|_window, cx| AgentPanel::new(Theme::dark(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_storage(storage.clone(), cx);
+            let active = panel.active;
+            let thread_id = panel.threads[active].id.clone();
+            let end_turn = |panel: &mut AgentPanel, cx: &mut Context<AgentPanel>| {
+                panel.on_event(
+                    active,
+                    AgentEvent::TurnEnded {
+                        reason: TurnEnd::Completed,
+                    },
+                    cx,
+                );
+            };
+            panel.on_event(active, AgentEvent::TurnStarted, cx);
+            panel.on_event(active, AgentEvent::AgentChunk("CI を待ちます。".into()), cx);
+            end_turn(panel, cx);
+            assert_eq!(saved(&thread_id), vec!["CI を待ちます。"]);
+
+            // 裏のコマンドが終わり、自分から動き直す。
+            panel.on_event(active, work(true, 0), cx);
+            panel.on_event(active, AgentEvent::AgentChunk("CI が通".into()), cx);
+            panel.on_event(active, work(true, 1), cx);
+            assert_eq!(
+                saved(&thread_id),
+                vec!["CI を待ちます。"],
+                "書いている途中の本文は保存しない"
+            );
+            panel.on_event(active, AgentEvent::AgentChunk("りました。".into()), cx);
+            panel.on_event(active, work(false, 1), cx);
+            assert_eq!(
+                saved(&thread_id),
+                vec!["CI を待ちます。", "CI が通りました。"],
+                "走りが終わったら、出そろった本文を保存する"
+            );
+
+            // もう一度動き直した分は、前の本文に足さずに次の行として残る。
+            panel.on_event(active, work(true, 0), cx);
+            panel.on_event(active, AgentEvent::AgentChunk("公開しました。".into()), cx);
+            panel.on_event(active, work(false, 0), cx);
+            assert_eq!(saved(&thread_id).len(), 3);
+
+            // ターンの本文は、これまでどおりターンの終わりに 1 度だけ書く（走っている印は先に落ちる）。
+            panel.on_event(active, AgentEvent::TurnStarted, cx);
+            panel.on_event(active, work(true, 0), cx);
+            panel.on_event(
+                active,
+                AgentEvent::AgentChunk("どういたしまして。".into()),
+                cx,
+            );
+            panel.on_event(active, work(false, 0), cx);
+            assert_eq!(saved(&thread_id).len(), 3);
+            end_turn(panel, cx);
+        });
+
+        // 再起動 = 同じ DB を別のパネルが読み直す。
+        let restarted = cx.new(|cx| AgentPanel::new(Theme::dark(), cx));
+        restarted.update(cx, |panel, cx| {
+            panel.set_storage(storage.clone(), cx);
+            let texts: Vec<&str> = panel.threads[panel.active]
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Agent(text) => Some(text.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts,
+                vec![
+                    "CI を待ちます。",
+                    "CI が通りました。",
+                    "公開しました。",
+                    "どういたしまして。",
+                ]
+            );
+        });
+        std::fs::remove_file(settings_path).ok();
+        std::fs::remove_dir_all(folder).ok();
     }
 
     /// O11: ターンのトークンとコスト（会話の累計の差分）を台帳へ書き、レート制限はエージェントごとの

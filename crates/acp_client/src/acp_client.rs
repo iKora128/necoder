@@ -6,6 +6,7 @@
 //!
 //! 実行時検証: `claude-agent-acp` バイナリ + Claude 認証が要る（実環境で live 検証済み）。
 
+pub mod background;
 pub mod codex_limits;
 pub mod connections;
 pub mod connector;
@@ -391,6 +392,10 @@ pub enum AgentEvent {
     ConnectorsUnavailable,
     /// ターンに使ったトークン（`PromptResponse._meta.quota`・O11）。`TurnEnded` の直前に流す。
     TurnUsage(usage::TurnTokens),
+    /// ターンの外で続いている仕事（裏のコマンド・自分から動き直した走り・予約した起床）が変わった。
+    /// 届くたびに**全量置換**。Claude だけが送る（[`background`]）。UI はこれが残っている間、
+    /// 「使っていないエージェント」として止めない。
+    BackgroundWork(background::BackgroundWork),
     /// エージェントが広告する権限モード一覧 + 現在モード（セッション開始時）。`(mode_id, 表示名)`。
     Modes {
         modes: Vec<(String, String)>,
@@ -3040,7 +3045,11 @@ async fn run_session_attempt(
             }
 
             // プリセットの `_meta`。new と load で同じ物を使う（上の `preset` のコメント参照）。
-            let session_meta = preferences.preset.to_meta();
+            let mut session_meta = preferences.preset.to_meta();
+            // Claude には、ターンの外で続いている仕事の知らせも頼む（[`background`]）。
+            if command.is_claude_adapter() {
+                session_meta = Some(background::watch(session_meta));
+            }
 
             let accepts_images = initialized.agent_capabilities.prompt_capabilities.image;
             let can_load = initialized.agent_capabilities.load_session;
@@ -3384,6 +3393,8 @@ async fn run_session_attempt(
             // ターンが畳まれてから順に処理する（ログイン待ちの間に届いた分から続く）。
             // 応答を待っている差し込み（ターンを跨いで見張る）。
             let mut steering = Steering::new();
+            // ターンの外で続いている仕事。プロセスごとに空から数える（前のプロセスの物は残っていない）。
+            let mut background = background::BackgroundWork::default();
 
             // UI からの指示（prompt / モード変更）を単一チャネルで捌く。
             loop {
@@ -3413,7 +3424,7 @@ async fn run_session_attempt(
                         };
                         match idle_event {
                             IdleEvent::Update(Ok(message)) => {
-                                handle_session_message(message, &event_tx).await?;
+                                handle_session_message(message, &event_tx, &mut background).await?;
                                 continue;
                             }
                             // ターンの閉じ際に送った差し込みの応答。待っている分があっても、もう
@@ -3446,7 +3457,8 @@ async fn run_session_attempt(
                                 // 閉じる直前に届いていた更新（会話名など）は取りこぼさず流してから畳む。
                                 while let Some(Ok(message)) = session.read_update().now_or_never() {
                                     if let Err(error) =
-                                        handle_session_message(message, &event_tx).await
+                                        handle_session_message(message, &event_tx, &mut background)
+                                            .await
                                     {
                                         eprintln!("切断直前の更新を処理できない: {error}");
                                     }
@@ -3743,7 +3755,7 @@ async fn run_session_attempt(
                     // 通知（本文・ツール・状態）とリクエスト（権限確認・Elicitation）を捌く。リクエストは
                     // 応答するまで返らない＝ターンは正しくブロックされる（agent 側も待っている）。
                     let sink = if restarting { &discard_tx } else { &event_tx };
-                    let report = handle_session_message(update, sink).await?;
+                    let report = handle_session_message(update, sink, &mut background).await?;
                     let Some(report) = report.filter(|_| watch_connectors && !restarting) else {
                         continue;
                     };
@@ -3808,6 +3820,7 @@ async fn run_session_attempt(
 async fn handle_session_message(
     message: acp::SessionMessage,
     event_tx: &mpsc::UnboundedSender<AgentEvent>,
+    background: &mut background::BackgroundWork,
 ) -> Result<Option<ConnectorReport>, acp::Error> {
     let acp::SessionMessage::SessionMessage(dispatch) = message else {
         // StopReason は `send_prompt` 経由でしか流れず、ここは自前送信（PromptFinished で終端を
@@ -3815,16 +3828,22 @@ async fn handle_session_message(
         return Ok(None);
     };
     let mut connectors = None;
+    let background_before = background.clone();
     acp::util::MatchDispatch::new(dispatch)
         .if_notification(async |notification: v1::SessionNotification| {
+            if let v1::SessionUpdate::ToolCallUpdate(update) = &notification.update {
+                background.apply_tool_result(update.meta.as_ref());
+            }
             session_update_events(notification.update, |event| {
                 event_tx.unbounded_send(event).ok();
             });
             Ok(())
         })
         .await
-        // ターンの始めの SDK `system/init`（コネクタを見張るセッションだけが受け取る）。
+        // 頼んだ種類の SDK のメッセージ: 裏の作業と、ターンの始めの `system/init`（コネクタを見張る
+        // セッションだけが受け取る）。
         .if_notification(async |notification: ClaudeSdkMessage| {
+            background.apply_sdk_message(&notification.message);
             if let Some(report) = connector_report(&notification.message) {
                 event_tx
                     .unbounded_send(AgentEvent::Connectors(report.clone()))
@@ -3851,6 +3870,11 @@ async fn handle_session_message(
         )
         .await
         .otherwise_ignore()?;
+    if *background != background_before {
+        event_tx
+            .unbounded_send(AgentEvent::BackgroundWork(background.clone()))
+            .ok();
+    }
     Ok(connectors)
 }
 
@@ -6640,8 +6664,15 @@ for line in sys.stdin:
     ) -> Option<serde_json::Value> {
         let script = AGENT_THAT_ECHOES_META
             .replace("LOAD_CAP", if load_advertised { "True" } else { "False" });
+        echoed_params_from(&script, preferences)
+    }
+
+    fn echoed_params_from(
+        script: &str,
+        preferences: SessionPreferences,
+    ) -> Option<serde_json::Value> {
         let (outcome, events) =
-            run_fake_agent_until_session_ends(&script, preferences, Some("やあ"))?;
+            run_fake_agent_until_session_ends(script, preferences, Some("やあ"))?;
         outcome.expect("セッションは正常終了する");
         let echoed = events
             .iter()
@@ -6699,6 +6730,33 @@ for line in sys.stdin:
         };
         assert_eq!(received["method"], "session/new", "{received}");
         assert_eq!(received["has_meta"], false, "{received}");
+    }
+
+    /// Claude には、ターンの外で続いている仕事の知らせを頼む。再開（`session/load`）で頼み忘れると、
+    /// 再開した会話だけ、待っている間に止まる。
+    #[test]
+    fn claude_is_asked_to_relay_its_background_work() {
+        // 起動コマンドに名前があれば claude-agent-acp と見なされる（[`AgentCommand::is_claude_adapter`]）。
+        let script = format!(
+            "# claude-agent-acp\n{}",
+            AGENT_THAT_ECHOES_META.replace("LOAD_CAP", "True")
+        );
+        for (resume, method) in [(None, "session/new"), (Some("prev-1"), "session/load")] {
+            let preferences = SessionPreferences {
+                resume: resume.map(str::to_string),
+                ..SessionPreferences::default()
+            };
+            let Some(received) = echoed_params_from(&script, preferences) else {
+                eprintln!("python3 が PATH に無いためスキップ");
+                return;
+            };
+            assert_eq!(received["method"], method, "{received}");
+            assert_eq!(
+                received["meta"],
+                serde_json::Value::Object(background::watch(None)),
+                "{received}"
+            );
+        }
     }
 
     /// 偽エージェント（`PROVIDERS_CAP` を置換して使う）: 受け取った method の順、`providers/set` の
@@ -8362,6 +8420,7 @@ for line in sys.stdin:
                         AgentEvent::ConnectorsReconnecting => eprintln!("[connectors] 起こし直す"),
                         AgentEvent::ConnectorsUnavailable => eprintln!("[connectors] 繋がらない"),
                         AgentEvent::TurnUsage(tokens) => eprintln!("[turn usage] {tokens:?}"),
+                        AgentEvent::BackgroundWork(work) => eprintln!("[background] {work:?}"),
                         AgentEvent::Modes { modes, current } => {
                             eprintln!("[modes] current={current} available={modes:?}")
                         }
@@ -8957,6 +9016,99 @@ for line in sys.stdin:
                 .iter()
                 .any(|event| matches!(event, AgentEvent::TurnStarted)),
             "prompt は送っていない: {events:?}"
+        );
+    }
+
+    /// 偽エージェント: prompt を受けずに、裏のコマンドの開始・起床の予約・自分から動き直した走りを
+    /// 送る（claude-agent-acp 0.117.1 から届いた形）。
+    const AGENT_WITH_BACKGROUND_WORK: &str = r#"
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def sdk(message):
+    send({"jsonrpc": "2.0", "method": "_claude/sdkMessage",
+          "params": {"sessionId": "sess-1", "message": dict(message, type="system")}})
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid,
+              "result": {"protocolVersion": params.get("protocolVersion", 1)}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-1"}})
+        sdk({"subtype": "background_tasks_changed",
+             "tasks": [{"task_id": "b1", "task_type": "local_bash", "description": "Wait for CI"}]})
+        send({"jsonrpc": "2.0", "method": "session/update",
+              "params": {"sessionId": "sess-1",
+                         "update": {"sessionUpdate": "tool_call_update", "toolCallId": "toolu_1",
+                                    "_meta": {"claudeCode": {
+                                        "toolName": "ScheduleWakeup",
+                                        "toolResponse": {"scheduledFor": 1798018020000,
+                                                         "clampedDelaySeconds": 1500,
+                                                         "wasClamped": False}}}}}})
+        sdk({"subtype": "background_tasks_changed", "tasks": []})
+        sdk({"subtype": "session_state_changed", "state": "running"})
+        send({"jsonrpc": "2.0", "method": "session/update",
+              "params": {"sessionId": "sess-1",
+                         "update": {"sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": "CI passed"}}}})
+        sdk({"subtype": "session_state_changed", "state": "idle"})
+"#;
+
+    /// ターンの外で続いている仕事は、変わるたびに全量で UI へ届く（自分から動き直した本文も流れるが、
+    /// ターンの始まりと終わりは出ない＝これが無いと UI は待っていることを知れない）。
+    #[test]
+    fn background_work_reaches_the_ui_outside_a_turn() {
+        let work = |events: &[AgentEvent]| -> Vec<background::BackgroundWork> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::BackgroundWork(work) => Some(work.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let Some(events) =
+            collect_idle_events(AGENT_WITH_BACKGROUND_WORK, |events| work(events).len() == 5)
+        else {
+            eprintln!("python3 が PATH に無いためスキップ");
+            return;
+        };
+        let seen: Vec<(usize, bool, usize)> = work(&events)
+            .iter()
+            .map(|work| (work.tasks, work.running, work.wakeups.len()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (1, false, 0),
+                (1, false, 1),
+                (0, false, 1),
+                (0, true, 1),
+                (0, false, 1),
+            ],
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::AgentChunk(text) if text == "CI passed")),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::TurnStarted | AgentEvent::TurnEnded { .. }
+            )),
+            "{events:?}"
         );
     }
 

@@ -806,8 +806,9 @@ pub enum QuitConfirmation {
 /// エージェントの作業中にスリープを止めるか（`keep_awake` の解釈・O13）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeepAwake {
-    /// 作業中（Working）のスレッドが 1 本でもある間だけ、放っておいた時のスリープを止める。
-    /// 承認待ち・質問待ちは数えない（人の返事を待つ間まで起こし続けない）。
+    /// 作業しているスレッドが 1 本でもある間だけ、放っておいた時のスリープを止める。裏の作業を待っている
+    /// 間も数える（何をいつまで数えるかは `workspace::keep_awake`）。承認待ち・質問待ちは数えない（人の
+    /// 返事を待つ間まで起こし続けない）。
     WhileWorking,
     /// 止めない（OS の設定どおりに眠る）。
     Off,

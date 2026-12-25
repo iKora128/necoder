@@ -798,6 +798,7 @@ impl AgentPanel {
                 digest: None,
                 outcome: TurnOutcome::Completed,
                 muted: true,
+                unprompted: false,
             });
         }
         cx.notify();
@@ -909,6 +910,7 @@ impl AgentPanel {
             digest: None,
             outcome: TurnOutcome::Completed,
             muted: true,
+            unprompted: false,
         });
         cx.notify();
     }

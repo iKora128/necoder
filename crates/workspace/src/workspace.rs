@@ -87,6 +87,7 @@ mod keymap_editing;
 mod notifications;
 mod overlays;
 mod ports;
+mod power_source;
 mod quit_guard;
 mod rail;
 mod rail_view;

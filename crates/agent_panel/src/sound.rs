@@ -41,12 +41,21 @@ pub enum Cue {
 /// macOS のシステム音（設定値 `"system"`）。
 const SYSTEM_SOUND: &str = "/System/Library/Sounds/Glass.aiff";
 
+#[cfg(test)]
+thread_local! {
+    /// この試験で鳴らすはずだった合図（本物の音は出さない）。
+    pub(crate) static PLAYED: std::cell::RefCell<Vec<Cue>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// 設定値どおりに鳴らす。`choice` は `settings.sound_done` / `sound_waiting`:
 /// 同梱の声（[`SOUND_VOICES`]）/ `"system"`（OS の音）/ `"off"` / 任意のファイルパス。
 /// `volume_percent` は `settings.sound_volume`（0〜100・0 は鳴らさない）。
 pub fn play(cue: Cue, choice: &str, volume_percent: u64) {
     // 試験と撮影は本物の音を出さない。本人の設定を読まないので OFF でも既定の声で鳴り、
     // 試験は並列に走るので連打になる（2026-11-04）。出荷ビルドにこの feature は入らない。
+    #[cfg(test)]
+    PLAYED.with_borrow_mut(|played| played.push(cue));
     if cfg!(any(test, feature = "silent")) {
         return;
     }
